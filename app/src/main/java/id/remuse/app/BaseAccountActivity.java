@@ -38,6 +38,7 @@ import android.widget.Toast;
 import androidx.webkit.ProxyConfig;
 import androidx.webkit.ProxyController;
 import androidx.webkit.WebViewFeature;
+import org.json.JSONArray;
 import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -120,6 +121,10 @@ public abstract class BaseAccountActivity extends Activity {
     private boolean pageReady = false;
     private boolean proxyReady = false; // override proxy selesai dipasang
     private boolean loadHomePending = false;
+    private String appliedProxySig = null; // tanda tangan proxy terpasang
+    private boolean proxyBlocked = false;  // proxy aktif tapi gagal dipasang
+    private boolean importPending = false; // impor cookie menunggu proxy siap
+    private boolean importingCookies = false;
     private boolean hiddenJob = false;
     private boolean jobBackgrounded = false; // v1.9.9: sudah dikembalikan ke latar sekali
 
@@ -208,7 +213,14 @@ public abstract class BaseAccountActivity extends Activity {
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         int slot = slot();
-        try { WebView.setDataDirectorySuffix("acc" + slot); } catch (Exception ignored) {}
+        try { WebView.setDataDirectorySuffix("acc" + slot); }
+        catch (Exception e) {
+            // Isolasi slot bergantung suffix ini; kegagalan tidak boleh diam.
+            Store.slotEvent(this, slot, "isolation_fail",
+                    Store.t(this, "direktori data WebView per akun gagal dipasang: ",
+                            "per-account WebView data directory failed: ")
+                            + e.getClass().getSimpleName());
+        }
         // A4: reset tertunda dicek PALING AWAL, sebelum proxy/handleIntent/muat
         // halaman. Berkas sesi plaintext langsung dihapus agar tidak bisa
         // diekspor/dikirim selagi cookie belum bersih; job ditahan (deferred).
@@ -347,6 +359,7 @@ public abstract class BaseAccountActivity extends Activity {
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
+        if (jobMode.isEmpty()) applyProxy(); // proxy berubah selagi hangat
         // A4: job yang datang selagi reset belum bersih ditahan, bukan dijalankan.
         if (resetGate || Store.pendingReset(this, slot())) {
             resetGate = true;
@@ -375,6 +388,14 @@ public abstract class BaseAccountActivity extends Activity {
         // Tunggu override proxy terpasang agar muatan pertama tidak
         // terlanjur direct sebelum proxy aktif.
         if (!proxyReady) { loadHomePending = true; return; }
+        if (proxyBlocked) return; // fail-closed: jangan muat direct
+        // Cookie impor (dialog tambah akun / impor berkas) dipasang
+        // sebelum halaman pertama, bukan sesudahnya.
+        if (!importingCookies && !Store.pendingReset(this, slot())
+                && Store.file(this, "import_" + slot() + ".json").exists()) {
+            doImportCookies();
+            return;
+        }
         if (homeLoaded) return;
         homeLoaded = true;
         int slot = slot();
@@ -545,6 +566,9 @@ public abstract class BaseAccountActivity extends Activity {
         // Label jujur selama halaman dingin disiapkan di depan.
         writeJobStage(coldSend || jobReliable ? "menyiapkan" : "mulai");
         updateJobOverlay();
+        // Impor cookie: pasang cookie dulu, halaman dimuat sesudahnya
+        // oleh doImportCookies — jangan loadHome lebih dulu.
+        if ("import".equals(mode)) { doImportCookies(); return; }
         // Job dari aplikasi sendiri: halaman boleh dimuat walau dialog
         // PIN pintu-luar masih menunggu (sama seperti jalur buka lama).
         loadHome();
@@ -563,7 +587,6 @@ public abstract class BaseAccountActivity extends Activity {
             try { web.onResume(); web.resumeTimers(); } catch (Exception ignored) {}
         }
         if ("export".equals(mode)) { doExportCookies(); return; }
-        if ("import".equals(mode)) { doImportCookies(); return; }
         if (pageReady) scheduleJobTick(600);
         // bila halaman belum siap, onPageFinished yang memicu jobTick
         String tok = jobToken;
@@ -579,7 +602,8 @@ public abstract class BaseAccountActivity extends Activity {
      */
     private void applyTimezoneOverride(WebView v, String url) {
         try {
-            String tz = Store.setting(this, "timezone_override", "");
+            String tz = Store.setting(this, "timezone_override_slot" + slot(), "");
+            if (tz.isEmpty()) tz = Store.setting(this, "timezone_override", "");
             if (tz.isEmpty() || url == null || !isMuseUrl(url)) return;
             if (!tz.matches("[A-Za-z0-9/_+-]+")) return;
             String js = "(function(){try{var TZ='" + tz + "';"
@@ -603,46 +627,99 @@ public abstract class BaseAccountActivity extends Activity {
     // ---------- proxy per proses ----------
     private void markProxyReady() {
         proxyReady = true;
+        proxyBlocked = false;
+        if (importPending) {
+            importPending = false;
+            ui.post(this::doImportCookies);
+            return;
+        }
         if (loadHomePending) { loadHomePending = false; ui.post(this::loadHome); }
     }
 
+    /** Proxy aktif tapi gagal dipasang: berhenti jujur, jangan direct. */
+    private void proxyFailClosed(String reasonId, String reasonEn) {
+        proxyBlocked = true;
+        Store.slotEvent(this, slot(), "proxy_fail", Store.t(this, reasonId, reasonEn));
+        ui.post(() -> {
+            if (web != null) web.stopLoading();
+            if (loadOverlay == null) { // UI belum dibangun (onCreate awal)
+                ui.postDelayed(() -> proxyFailClosed(reasonId, reasonEn), 600);
+                return;
+            }
+            showLoadOverlay(Store.t(this, "Proxy tidak terpasang", "Proxy not applied"),
+                    Store.t(this, reasonId, reasonEn)
+                            + Store.t(this, ". Halaman tidak dimuat langsung demi keamanan akun. Periksa pengaturan proxy, lalu coba lagi.",
+                                    ". The page was not loaded directly, to protect the account. Check the proxy settings, then retry."),
+                    true);
+        });
+    }
+
+    /**
+     * Pasang override proxy proses ini. v1.1.0: fail-closed default —
+     * addDirect hanya bila pengguna eksplisit mengaktifkan fallback
+     * (allowDirectFallback / setting proxy_fallback_<key>). Dipanggil di
+     * onCreate, onNewIntent, onResume; bila konfigurasi berubah dan
+     * halaman sudah termuat, halaman dimuat ulang sesudah override baru
+     * terpasang. Job berjalan tidak diganggu (pemanggil memeriksa).
+     */
     private void applyProxy() {
         try {
+            JSONObject slotProxy = Store.proxyRaw(this, "slot" + slot());
+            String key = slotProxy.optBoolean("enabled", false)
+                    ? "slot" + slot() : "global";
             JSONObject p = Store.proxy(this, slot());
-            if (!p.optBoolean("enabled", false)) { markProxyReady(); return; }
+            String sig = key + "|" + p.toString().hashCode() + "|"
+                    + Store.setting(this, "proxy_fallback_" + key, "0");
+            if (sig.equals(appliedProxySig) && proxyReady && !proxyBlocked) return;
+            boolean pageLoaded = web != null && web.getUrl() != null;
+            if (!p.optBoolean("enabled", false)) {
+                appliedProxySig = sig;
+                if (WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE))
+                    ProxyController.getInstance().clearProxyOverride(
+                            (Executor) Runnable::run, () -> {
+                                markProxyReady();
+                                if (pageLoaded) ui.post(() -> web.loadUrl(Store.HOME_URL));
+                            });
+                else markProxyReady();
+                return;
+            }
             if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
-                Store.slotEvent(this, slot(), "proxy_fail",
-                        Store.t(this, "proxy aktif tetapi WebView perangkat tidak mendukung override proxy",
-                                "proxy is on but this device WebView does not support proxy override"));
-                markProxyReady(); return;
+                appliedProxySig = sig;
+                proxyFailClosed("proxy aktif tetapi WebView perangkat tidak mendukung override proxy",
+                        "proxy is on but this device WebView does not support proxy override");
+                return;
             }
             String host = p.optString("host", "").trim();
             int port = p.optInt("port", 0);
             if (host.isEmpty() || port <= 0) {
-                Store.slotEvent(this, slot(), "proxy_fail",
-                        Store.t(this, "proxy aktif tetapi host/port belum valid",
-                                "proxy is on but host/port is not valid"));
-                markProxyReady(); return;
+                appliedProxySig = sig;
+                proxyFailClosed("proxy aktif tetapi host/port belum valid",
+                        "proxy is on but host/port is not valid");
+                return;
             }
             String type = p.optString("type", "http");
             String ruleHost = host.contains(":") && !host.startsWith("[")
                     ? "[" + host + "]" : host; // IPv6 wajib kurung siku
             String rule = type + "://" + ruleHost + ":" + port;
-            // A17 fail-closed: proxy gagal tidak jatuh ke direct diam-diam.
-            boolean failClosed = p.optBoolean("failClosed", false)
-                    || "1".equals(Store.setting(this,
-                            "proxy_failclosed_" + (slot() > 0 ? slot() : "global"), "0"));
+            boolean allowDirect = p.optBoolean("allowDirectFallback", false)
+                    || "1".equals(Store.setting(this, "proxy_fallback_" + key, "0"));
             ProxyConfig.Builder b = new ProxyConfig.Builder().addProxyRule(rule);
-            if (!failClosed) b.addDirect();
+            if (allowDirect) b.addDirect();
             ProxyConfig cfg = b.build();
-            Executor direct = Runnable::run;
-            ProxyController.getInstance().setProxyOverride(cfg, direct, this::markProxyReady);
+            boolean changed = appliedProxySig != null && !sig.equals(appliedProxySig);
+            appliedProxySig = sig;
+            ProxyController.getInstance().setProxyOverride(cfg,
+                    (Executor) Runnable::run, () -> {
+                        markProxyReady();
+                        Store.slotEvent(this, slot(), "proxy_ok",
+                                Store.t(this, "proxy terpasang sebelum halaman dimuat",
+                                        "proxy applied before page load"));
+                        if (changed && pageLoaded && jobMode.isEmpty())
+                            ui.post(() -> web.loadUrl(Store.HOME_URL));
+                    });
         } catch (Exception e) {
-            // Detail tanpa host/kredensial: cukup sebab umumnya.
-            Store.slotEvent(this, slot(), "proxy_fail",
-                    Store.t(this, "gagal memasang proxy: ", "could not apply proxy: ")
-                            + e.getClass().getSimpleName());
-            markProxyReady();
+            proxyFailClosed("gagal memasang proxy: " + e.getClass().getSimpleName(),
+                    "could not apply proxy: " + e.getClass().getSimpleName());
         }
     }
 
@@ -887,6 +964,12 @@ public abstract class BaseAccountActivity extends Activity {
     }
     private void retryLoad() {
         hideLoadOverlay();
+        if (proxyBlocked) { // coba pasang proxy lagi, bukan muat direct
+            appliedProxySig = null;
+            loadHomePending = true;
+            applyProxy();
+            return;
+        }
         WebView v = loadView != null ? loadView : web;
         if (v == null) return;
         if (loadUrl != null && !loadUrl.isEmpty()
@@ -902,6 +985,7 @@ public abstract class BaseAccountActivity extends Activity {
         if (popup != null && loadView == popup) { closePopup(false); return; }
         if (web != null) {
             web.stopLoading();
+            if (proxyBlocked) return; // fail-closed: tetap tidak direct
             if (!isMuseUrl(web.getUrl())) {
                 if (authFlowActive) endAuthFlow(false);
                 web.loadUrl(Store.HOME_URL);
@@ -1091,9 +1175,10 @@ public abstract class BaseAccountActivity extends Activity {
         s.setDatabaseEnabled(true);
         s.setAllowFileAccess(false);
         s.setAllowContentAccess(false); // A18: halaman tidak perlu akses content://
-        // v1.9.5: compatibility (bukan never) — halaman login Clerk/Meta
-        // memuat subresource campuran; never membuat halaman putih/redirect.
-        s.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
+        // v1.1.0 isolasi: mixed content ditolak. muse.ai dan penyedia
+        // login modern semuanya HTTPS; subresource http di halaman https
+        // adalah permukaan serangan, bukan kebutuhan alur login.
+        s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         s.setOffscreenPreRaster(true);
         s.setSafeBrowsingEnabled(true);
         s.setUserAgentString(ua());
@@ -1103,10 +1188,13 @@ public abstract class BaseAccountActivity extends Activity {
         s.setJavaScriptCanOpenWindowsAutomatically(true);
         s.setMediaPlaybackRequiresUserGesture(false);
         CookieManager.getInstance().setAcceptCookie(true);
-        // v1.9.5: cookie pihak ketiga SELALU aktif di slot (logika terbukti
-        // Musenatix); sesi Clerk/Facebook di iframe lintas origin, mematikannya
-        // saat slot terbaca tertaut tapi kedaluwarsa = redirect berputar.
-        CookieManager.getInstance().setAcceptThirdPartyCookies(w, true);
+        // v1.1.0 isolasi: cookie pihak ketiga hanya selama alur login /
+        // slot belum tertaut (Features.thirdPartyCookiesWanted); sesudah
+        // tertaut dimatikan. syncThirdPartyCookies memperbarui tiap
+        // navigasi, termasuk menghidupkan lagi saat sesi kedaluwarsa.
+        CookieManager.getInstance().setAcceptThirdPartyCookies(w,
+                Features.thirdPartyCookiesWanted(Features.NAV_MUSE,
+                        Store.slotUsed(this, slot()), authFlowActive));
         w.setLayerType(android.view.View.LAYER_TYPE_HARDWARE, null);
         if (!isPopup) syncBridges(w, Store.HOME_URL);
         else {
@@ -1939,25 +2027,96 @@ public abstract class BaseAccountActivity extends Activity {
         Store.putJson(this, "export_" + slot() + ".json", o);
         finishJob(true, "export-ok", "");
     }
+    /**
+     * Impor cookie bersih v1.1.0: tunggu proxy siap, bersihkan cookie +
+     * storage + cache + service worker slot, pasang cookie per domain
+     * asalnya, flush, baru muat HOME sekali. Format berkas impor:
+     * {cookies:[{domain,path,secure,expiry,name,value}]} atau format lama
+     * {cookie, cookie_www}. Hasil dicatat slot event; probe login yang
+     * ada memverifikasi sesudah halaman termuat.
+     */
     private void doImportCookies() {
+        if (importingCookies) return;
+        if (!proxyReady || proxyBlocked) { importPending = true; applyProxy(); return; }
+        importingCookies = true;
         Store.file(this, "export_" + slot() + ".json").delete(); // ekspor basi tidak ikut
         JSONObject o = Store.json(this, "import_" + slot() + ".json");
-        CookieManager cm = CookieManager.getInstance();
-        cm.setAcceptCookie(true);
-        int count = 0;
-        for (String key : new String[]{"cookie", "cookie_www"}) {
-            String all = o.optString(key, "");
-            if (all.isEmpty()) continue;
-            String url = "cookie_www".equals(key) ? "https://www.muse.ai" : Store.HOME_URL;
-            for (String pair : all.split(";")) {
-                String p = pair.trim();
-                if (p.contains("=")) { cm.setCookie(url, p + "; Path=/; Secure"); count++; }
+        // Kumpulkan baris cookie terstruktur dari format baru / lama.
+        java.util.List<String[]> rows = new java.util.ArrayList<>();
+        JSONArray arr = o.optJSONArray("cookies");
+        if (arr != null) {
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject c = arr.optJSONObject(i);
+                if (c == null || c.optString("name", "").isEmpty()) continue;
+                rows.add(new String[]{c.optString("domain", "muse.ai"),
+                        c.optString("path", "/"),
+                        c.optBoolean("secure", true) ? "1" : "0",
+                        String.valueOf(c.optLong("expiry", 0)),
+                        c.optString("name", ""), c.optString("value", ""), "0"});
             }
         }
-        cm.flush();
-        Store.file(this, "import_" + slot() + ".json").delete();
-        web.loadUrl(Store.HOME_URL);
-        finishJob(count > 0, "import-" + count, "");
+        if (rows.isEmpty()) {
+            rows.addAll(Features.parseCookieHeader(o.optString("cookie", ""), "muse.ai"));
+            rows.addAll(Features.parseCookieHeader(o.optString("cookie_www", ""), "www.muse.ai"));
+        }
+        // Bersihkan sesi lama agar tidak tercampur akun sebelumnya.
+        try {
+            if (web != null) {
+                web.stopLoading();
+                web.clearCache(true);
+                web.clearHistory();
+                web.clearFormData();
+                web.evaluateJavascript(
+                        "try{navigator.serviceWorker&&navigator.serviceWorker.getRegistrations()"
+                        + ".then(function(rs){rs.forEach(function(r){r.unregister();});});"
+                        + "window.caches&&caches.keys().then(function(ks){"
+                        + "ks.forEach(function(k){caches.delete(k);});});}catch(e){}", null);
+            }
+            android.webkit.WebStorage.getInstance().deleteAllData();
+        } catch (Exception ignored) {}
+        CookieManager cm = CookieManager.getInstance();
+        cm.setAcceptCookie(true);
+        cm.removeAllCookies(done -> {
+            int count = 0;
+            for (String[] r : rows) {
+                String domain = r[0].trim().toLowerCase(Locale.US);
+                String bare = domain.startsWith(".") ? domain.substring(1) : domain;
+                if (bare.isEmpty() || r[4].isEmpty()) continue;
+                StringBuilder cookie = new StringBuilder();
+                cookie.append(r[4]).append("=").append(r[5]);
+                if (domain.startsWith(".")) cookie.append("; Domain=").append(domain);
+                cookie.append("; Path=").append(r[1].isEmpty() ? "/" : r[1]);
+                if ("1".equals(r[2])) cookie.append("; Secure");
+                long expiry = 0;
+                try { expiry = Long.parseLong(r[3]); } catch (Exception ignored) {}
+                if (expiry > 0) {
+                    java.text.SimpleDateFormat fmt = new java.text.SimpleDateFormat(
+                            "EEE, dd MMM yyyy HH:mm:ss 'GMT'", Locale.US);
+                    fmt.setTimeZone(java.util.TimeZone.getTimeZone("UTC"));
+                    cookie.append("; Expires=").append(fmt.format(
+                            new java.util.Date(expiry * 1000L)));
+                }
+                cm.setCookie("https://" + bare, cookie.toString());
+                count++;
+            }
+            try { cm.flush(); } catch (Exception ignored) {}
+            Store.file(this, "import_" + slot() + ".json").delete();
+            importingCookies = false;
+            homeLoaded = true;
+            Store.slotEvent(this, slot(), count > 0 ? "import" : "import_fail",
+                    count > 0
+                            ? Store.t(this, "cookie impor terpasang (" + count
+                                            + "), memverifikasi login",
+                                    "imported cookies applied (" + count
+                                            + "), verifying sign-in")
+                            : Store.t(this, "impor cookie tidak berisi cookie berlaku",
+                                    "cookie import contained no valid cookies"));
+            if (web != null) web.loadUrl(Store.HOME_URL);
+            if (!jobMode.isEmpty()) finishJob(count > 0, "import-" + count, "");
+            // Verifikasi login oleh probe yang ada sesudah halaman termuat.
+            ui.postDelayed(this::probeLinkNow, 3000);
+            ui.postDelayed(this::probeLinkNow, 8000);
+        });
     }
 
     // ---------- mesin job ----------
@@ -2609,6 +2768,7 @@ public abstract class BaseAccountActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         resumedUi = true;
+        if (jobMode.isEmpty()) applyProxy(); // konfigurasi proxy segar
         // v1.10.0: slot dingin yang dibuka khusus job kirim DITUNGGU
         // siap di depan (komposer terdeteksi) baru kembali ke Talk;
         // langsung kembali (v1.9.9) membuat WebView tak termuat di

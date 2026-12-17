@@ -315,6 +315,7 @@ public class MainActivity extends Activity {
         out.putString("searchQuery", searchQuery);
         out.putString("groupFilter", groupFilter);
         out.putInt("pendingAvatarSlot", pendingAvatarSlot);
+        out.putInt("pendingCookiesSlot", pendingCookiesSlot);
         out.putString("pendingSaf", pendingSaf);
         // Kata sandi ekspor hanya di saved-state proses ini, tidak ke berkas (A22).
         out.putBoolean("exportPasswordSet", exportPasswordSet);
@@ -329,6 +330,7 @@ public class MainActivity extends Activity {
         searchQuery = saved.getString("searchQuery", "");
         groupFilter = saved.getString("groupFilter", "");
         pendingAvatarSlot = saved.getInt("pendingAvatarSlot", -1);
+        pendingCookiesSlot = saved.getInt("pendingCookiesSlot", -1);
         pendingSaf = saved.getString("pendingSaf", "");
         exportPasswordSet = saved.getBoolean("exportPasswordSet", false);
         pendingExportPassword = saved.getString("pendingExportPassword", "");
@@ -688,9 +690,7 @@ public class MainActivity extends Activity {
         fabAdd.setElevation(Ui.dp(this, 6));
         fabAdd.setOnClickListener(v -> {
             Ui.haptic(v);
-            for (int slot = 1; slot <= Store.SLOT_TOTAL; slot++)
-                if (!Store.slotUsed(this, slot)) { openSlot(slot); return; }
-            toast(t("Semua 20 akun sudah terpakai.", "All 20 accounts are in use."));
+            addAccountDialog();
         });
         root.addView(fabAdd);
         root.addView(header);
@@ -3401,11 +3401,13 @@ public class MainActivity extends Activity {
         EditText pass = labeledField(form, t("Kata sandi (opsional)", "Password (optional)"), "",
                 p.optString("pass", ""));
         pass.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        // v1.1.0: fail-closed adalah default; fallback direct hanya bila
+        // pengguna eksplisit menyalakannya di sini.
         Switch failClosed = addSwitchRow(form,
-                t("Bila proxy gagal, jangan sambung langsung (fail-closed)",
-                        "If the proxy fails, do not connect directly (fail-closed)"),
-                p.optBoolean("failClosed", false)
-                        || "1".equals(Store.setting(this, "proxy_failclosed_" + key, "0")), null);
+                t("Bila proxy gagal, sambung langsung saja (fallback, tidak aman)",
+                        "If the proxy fails, connect directly (fallback, unsafe)"),
+                p.optBoolean("allowDirectFallback", false)
+                        || "1".equals(Store.setting(this, "proxy_fallback_" + key, "0")), null);
         EditText quick = labeledField(form, t("Impor cepat", "Quick import"),
                 "host:port:user:pass", "");
         TextView error = Ui.muted(this, "", 13);
@@ -3595,12 +3597,14 @@ public class MainActivity extends Activity {
             o.put("port", prt);
             o.put("user", user.getText().toString().trim());
             o.put("pass", pass.getText().toString());
-            o.put("failClosed", failClosed);
+            o.put("allowDirectFallback", failClosed);
+            o.put("failClosed", !failClosed);
             Store.saveProxy(this, key, o);
             Store.saveProxyList(this, key, parseProxyList(rot.getText().toString(),
                     o.optString("type", "http"), originalList));
             Store.setSetting(this, "proxy_autorotate_" + key, autoRotate ? "1" : "0");
-            Store.setSetting(this, "proxy_failclosed_" + key, failClosed ? "1" : "0");
+            Store.setSetting(this, "proxy_fallback_" + key, failClosed ? "1" : "0");
+            Store.setSetting(this, "proxy_failclosed_" + key, failClosed ? "0" : "1");
             applyProxyToWarmTabs(key);
             render();
         } catch (Exception e) {
@@ -4204,6 +4208,245 @@ public class MainActivity extends Activity {
         Bitmap cropped = Bitmap.createBitmap(bmp, (bmp.getWidth() - side) / 2, (bmp.getHeight() - side) / 2, side, side);
         return Bitmap.createScaledBitmap(cropped, size, size, true);
     }
+    /** Baris cookie terstruktur -> JSONArray untuk berkas impor slot. */
+    private JSONArray cookieRowsJson(java.util.List<String[]> rows) {
+        JSONArray arr = new JSONArray();
+        for (String[] r : rows) {
+            try {
+                JSONObject c = new JSONObject();
+                c.put("domain", r[0]); c.put("path", r[1]);
+                c.put("secure", "1".equals(r[2]));
+                c.put("expiry", Long.parseLong(r[3]));
+                c.put("name", r[4]); c.put("value", r[5]);
+                arr.put(c);
+            } catch (Exception ignored) {}
+        }
+        return arr;
+    }
+
+    /**
+     * Tempelan cookie apa adanya -> baris terstruktur: JSON ekspor Remuse
+     * ({"slots":[...]} atau {"cookie":...}), Netscape cookies.txt (ada tab),
+     * atau header Cookie "a=1; b=2". Kosong/tidak terbaca = daftar kosong.
+     */
+    private java.util.List<String[]> cookieRowsFromText(String text) {
+        java.util.List<String[]> rows = new java.util.ArrayList<>();
+        if (text == null) return rows;
+        String trimmed = text.trim();
+        if (trimmed.isEmpty()) return rows;
+        if (trimmed.startsWith("{")) {
+            try {
+                JSONObject root = new JSONObject(trimmed);
+                JSONArray slots = root.optJSONArray("slots");
+                JSONObject one = slots != null && slots.length() > 0
+                        ? slots.optJSONObject(0) : root;
+                if (one != null) {
+                    JSONArray arr = one.optJSONArray("cookies");
+                    if (arr != null) {
+                        for (int i = 0; i < arr.length(); i++) {
+                            JSONObject c = arr.optJSONObject(i);
+                            if (c == null || c.optString("name", "").isEmpty()) continue;
+                            rows.add(new String[]{c.optString("domain", "muse.ai"),
+                                    c.optString("path", "/"),
+                                    c.optBoolean("secure", true) ? "1" : "0",
+                                    String.valueOf(c.optLong("expiry", 0)),
+                                    c.optString("name", ""), c.optString("value", ""), "0"});
+                        }
+                    }
+                    if (rows.isEmpty()) {
+                        rows.addAll(Features.parseCookieHeader(
+                                one.optString("cookie", ""), "muse.ai"));
+                        rows.addAll(Features.parseCookieHeader(
+                                one.optString("cookie_www", ""), "www.muse.ai"));
+                    }
+                }
+            } catch (Exception ignored) {}
+            return rows;
+        }
+        if (trimmed.contains("\t"))
+            return Features.parseCookiesStructured(trimmed, "muse.ai",
+                    System.currentTimeMillis() / 1000);
+        return Features.parseCookieHeader(trimmed, "muse.ai");
+    }
+
+    /**
+     * Dialog Tambah akun satu layar (v1.1.0): nama, proxy khusus per akun
+     * format URL + uji IP, zona waktu per akun, tempel cookie opsional.
+     * Semua disimpan sebelum Activity slot dibuka, sehingga proxy,
+     * timezone, dan cookie berlaku sejak halaman pertama.
+     */
+    private void addAccountDialog() {
+        int slot = -1;
+        for (int i = 1; i <= Store.SLOT_TOTAL; i++)
+            if (!Store.slotUsed(this, i)) { slot = i; break; }
+        if (slot < 0) {
+            toast(t("Semua 20 akun sudah terpakai.", "All 20 accounts are in use."));
+            return;
+        }
+        final int target = slot;
+        LinearLayout form = Ui.col(this);
+        form.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 16), Ui.dp(this, 8));
+        EditText name = labeledField(form, t("Nama tampilan (opsional)", "Display name (optional)"),
+                t("kosongkan untuk nama bawaan", "leave empty for the default name"), "");
+        EditText proxyUrl = labeledField(form,
+                t("Proksi khusus akun ini (opsional)", "Proxy for this account (optional)"),
+                "http://user:pass@host:port", "");
+        form.addView(Ui.muted(this, t(
+                "Kosongkan untuk mengikuti proxy global / jaringan sistem. Berlaku sejak halaman pertama akun dibuka.",
+                "Leave empty to follow the global proxy / system network. Applies from the first page."), 12));
+        TextView testResult = Ui.muted(this, "", 13);
+        Button test = Ui.button(this, t("Uji dan periksa IP", "Test and check IP"), false);
+        test.setOnClickListener(v -> {
+            String text = proxyUrl.getText().toString().trim();
+            if (text.isEmpty()) {
+                testResult.setText(t("Isi URL proxy dulu untuk diuji.",
+                        "Fill in the proxy URL first to test it."));
+                return;
+            }
+            String[] parsed = Features.parseProxyUrl(text);
+            if (parsed == null) {
+                testResult.setTextColor(dangerColor());
+                testResult.setText(t("Format proxy tidak terbaca. Pakai http://user:pass@host:port atau socks5://host:port.",
+                        "Unreadable proxy format. Use http://user:pass@host:port or socks5://host:port."));
+                return;
+            }
+            try {
+                JSONObject candidate = new JSONObject();
+                candidate.put("enabled", true);
+                candidate.put("type", parsed[0]);
+                candidate.put("host", parsed[1]);
+                candidate.put("port", Integer.parseInt(parsed[2]));
+                candidate.put("user", parsed[3]);
+                candidate.put("pass", parsed[4]);
+                testResult.setText(t("Menguji proxy…", "Testing proxy…"));
+                testProxyAsync(candidate, (ok, detail) -> {
+                    testResult.setText(ok
+                            ? t("Berhasil · IP keluar ", "OK · outgoing IP ") + detail
+                            : t("Gagal: ", "Failed: ") + detail);
+                    testResult.setTextColor(ok ? okColor() : dangerColor());
+                });
+            } catch (Exception ignored) {}
+        });
+        form.addView(test);
+        form.addView(testResult);
+        // Zona waktu per akun (chip).
+        TextView tzLabel = Ui.text(this, t("Zona waktu akun ini", "Timezone for this account"), 13, true);
+        tzLabel.setPadding(Ui.dp(this, 4), Ui.dp(this, 12), Ui.dp(this, 4), Ui.dp(this, 2));
+        form.addView(tzLabel);
+        String[][] tzOptions = {
+                {"", t("Sistem default", "System default")},
+                {"America/Los_Angeles", "Los Angeles"},
+                {"America/Denver", "Denver"},
+                {"America/Chicago", "Chicago"},
+                {"America/New_York", "New York"},
+                {"Europe/London", "London"},
+                {"Asia/Jakarta", "Jakarta"},
+                {"Asia/Singapore", "Singapura"},
+                {"Asia/Tokyo", "Tokyo"},
+                {"UTC", "UTC"}};
+        String[] chosenTz = {""};
+        java.util.List<Button> tzChips = new java.util.ArrayList<>();
+        LinearLayout tzRow = null;
+        for (int i = 0; i < tzOptions.length; i++) {
+            if (i % 3 == 0) { tzRow = Ui.row(this); form.addView(tzRow); }
+            final String[] opt = tzOptions[i];
+            Button chip = markChip(Ui.chipButton(this, opt[1], opt[0].isEmpty()),
+                    opt[1], opt[0].isEmpty());
+            chip.setTextSize(Ui.TYPE_SMALL);
+            chip.setMaxLines(2);
+            chip.setOnClickListener(v -> {
+                chosenTz[0] = opt[0];
+                for (int k = 0; k < tzChips.size(); k++)
+                    markChip(tzChips.get(k), tzOptions[k][1],
+                            tzOptions[k][0].equals(chosenTz[0]));
+                renderChips(tzChips, tzOptions, chosenTz[0]);
+            });
+            tzChips.add(chip);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            lp.setMargins(Ui.dp(this, Ui.SP_4), Ui.dp(this, Ui.SP_4),
+                    Ui.dp(this, Ui.SP_4), Ui.dp(this, Ui.SP_4));
+            tzRow.addView(chip, lp);
+        }
+        EditText cookiePaste = labeledField(form,
+                t("Impor cookie (opsional, tempel dari browser yang masuk)",
+                        "Import cookies (optional, paste from the signed-in browser)"),
+                "a=1; b=2 / Netscape cookies.txt / JSON", "");
+        cookiePaste.setSingleLine(false);
+        cookiePaste.setMinLines(3);
+        form.addView(Ui.muted(this, t(
+                "Biarkan kosong untuk masuk setelah membuat akun. Tempel cookie untuk langsung masuk saat akun dibuat dan dibuka.",
+                "Leave empty to sign in after creating the account. Paste cookies to sign in as the account is created and opened."), 12));
+        TextView error = Ui.muted(this, "", 13);
+        error.setTextColor(dangerColor());
+        form.addView(error);
+        android.app.AlertDialog dlg = Ui.dialog(this)
+                .setTitle(t("Tambah akun Muse", "Add Muse account"))
+                .setView(scrollForm(form))
+                .setPositiveButton(t("Buat dan buka", "Create and open"), null)
+                .setNegativeButton(t("Batal", "Cancel"), null).create();
+        dlg.setOnShowListener(d -> dlg.getButton(android.app.AlertDialog.BUTTON_POSITIVE)
+                .setOnClickListener(x -> {
+                    String proxyText = proxyUrl.getText().toString().trim();
+                    String[] parsed = proxyText.isEmpty()
+                            ? null : Features.parseProxyUrl(proxyText);
+                    if (!proxyText.isEmpty() && parsed == null) {
+                        error.setText(t("Format proxy tidak terbaca. Pakai http://user:pass@host:port atau socks5://host:port, atau kosongkan.",
+                                "Unreadable proxy format. Use http://user:pass@host:port or socks5://host:port, or leave it empty."));
+                        return;
+                    }
+                    String paste = cookiePaste.getText().toString().trim();
+                    java.util.List<String[]> rows = cookieRowsFromText(paste);
+                    if (!paste.isEmpty() && rows.isEmpty()) {
+                        error.setText(t("Cookie tempelan tidak terbaca. Pakai header a=1; b=2, Netscape cookies.txt, atau JSON ekspor, atau kosongkan.",
+                                "Pasted cookies could not be read. Use an a=1; b=2 header, Netscape cookies.txt, or export JSON, or leave it empty."));
+                        return;
+                    }
+                    // Simpan semua sebelum Activity slot dibuka.
+                    String displayName = name.getText().toString().trim();
+                    if (!displayName.isEmpty()) Store.setSlotName(this, target, displayName);
+                    if (parsed != null) {
+                        try {
+                            JSONObject o = new JSONObject();
+                            o.put("enabled", true);
+                            o.put("type", parsed[0]);
+                            o.put("host", parsed[1]);
+                            o.put("port", Integer.parseInt(parsed[2]));
+                            o.put("user", parsed[3]);
+                            o.put("pass", parsed[4]);
+                            o.put("allowDirectFallback", false);
+                            o.put("failClosed", true);
+                            Store.saveProxy(this, "slot" + target, o);
+                        } catch (Exception ignored) {}
+                    }
+                    Store.setSetting(this, "timezone_override_slot" + target, chosenTz[0]);
+                    if (!rows.isEmpty()) {
+                        try {
+                            JSONObject imp = new JSONObject();
+                            imp.put("slot", target);
+                            imp.put("cookies", cookieRowsJson(rows));
+                            Store.putJson(this, "import_" + target + ".json", imp);
+                        } catch (Exception ignored) {}
+                    }
+                    dlg.dismiss();
+                    openSlot(target);
+                }));
+        dlg.show();
+    }
+
+    /** Segarkan tampilan chip zona waktu terpilih (gaya chipButton). */
+    private void renderChips(java.util.List<Button> chips, String[][] options, String chosen) {
+        for (int i = 0; i < chips.size() && i < options.length; i++) {
+            boolean sel = options[i][0].equals(chosen);
+            Button chip = chips.get(i);
+            Button style = Ui.chipButton(this, options[i][1], sel);
+            chip.setBackground(style.getBackground());
+            chip.setTextColor(style.getTextColors());
+            chip.setTypeface(style.getTypeface());
+            markChip(chip, options[i][1], sel);
+        }
+    }
+
     /** Pilih akun tujuan lalu berkas cookies.txt (format Netscape browser). */
     private void pickCookiesTxtSlot() {
         String[] items = new String[Store.SLOT_TOTAL];
@@ -4213,6 +4456,8 @@ public class MainActivity extends Activity {
         Ui.dialog(this).setTitle(t("Impor cookies.txt ke akun", "Import cookies.txt to account"))
                 .setItems(items, (d, which) -> {
                     pendingCookiesSlot = which + 1;
+                    Store.setSetting(this, "pending_cookies_slot",
+                            String.valueOf(pendingCookiesSlot));
                     Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
                     pick.setType("*/*"); pick.addCategory(Intent.CATEGORY_OPENABLE);
                     startActivityForResult(pick, 77);
@@ -4222,36 +4467,43 @@ public class MainActivity extends Activity {
 
     private void readCookiesTxtFrom(Uri uri) {
         int slot = pendingCookiesSlot;
+        if (slot < 1 || slot > Store.SLOT_TOTAL) {
+            try {
+                slot = Integer.parseInt(Store.setting(this, "pending_cookies_slot", "-1"));
+            } catch (Exception ignored) { slot = -1; }
+        }
         pendingCookiesSlot = -1;
+        Store.setSetting(this, "pending_cookies_slot", "");
         if (slot < 1 || slot > Store.SLOT_TOTAL) {
             toast(t("Akun tujuan hilang. Ulangi impor cookies.txt.", "Destination account lost. Repeat the cookies.txt import."));
             return;
         }
+        final int target = slot;
         toast(t("Membaca cookies.txt…", "Reading cookies.txt…"));
         new Thread(() -> {
-            String cookie = "";
+            java.util.List<String[]> rows = new java.util.ArrayList<>();
             try (InputStream in = getContentResolver().openInputStream(uri)) {
                 if (in != null) {
                     String text = readCapped(in, 2_000_000);
-                    cookie = Features.parseCookiesTxt(text, "muse.ai",
-                            System.currentTimeMillis() / 1000);
+                    if (text != null) rows = Features.parseCookiesStructured(
+                            text, "muse.ai", System.currentTimeMillis() / 1000);
                 }
             } catch (Exception ignored) {}
-            final String fCookie = cookie;
+            final java.util.List<String[]> fRows = rows;
             ui.post(() -> {
-                if (fCookie.isEmpty()) {
+                if (fRows.isEmpty()) {
                     toast(t("Tidak ada cookie muse.ai yang berlaku di berkas itu. Pastikan ekspor cookies.txt dari muse.ai dan belum kedaluwarsa.",
                             "No valid muse.ai cookies in that file. Make sure it is a cookies.txt export from muse.ai and not expired."));
                     return;
                 }
                 try {
                     JSONObject o = new JSONObject();
-                    o.put("slot", slot);
-                    o.put("cookie", fCookie);
-                    Store.putJson(this, "import_" + slot + ".json", o);
+                    o.put("slot", target);
+                    o.put("cookies", cookieRowsJson(fRows));
+                    Store.putJson(this, "import_" + target + ".json", o);
                 } catch (Exception ignored) {}
-                startJob("import", "", List.of(slot));
-                toast(t("Cookie dipasang ke ", "Cookies applied to ") + Store.displayName(this, slot)
+                startJob("import", "", List.of(target));
+                toast(t("Cookie dipasang ke ", "Cookies applied to ") + Store.displayName(this, target)
                         + t(", membuka akun untuk verifikasi login…", ", opening the account to verify login…"));
             });
         }).start();

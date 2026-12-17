@@ -1056,13 +1056,13 @@ public final class Features {
      */
     public static boolean thirdPartyCookiesWanted(int navClass, boolean slotLinked,
                                                   boolean authFlowActive) {
-        // v1.9.5: selalu aktif di WebView slot (logika terbukti Musenatix).
-        // Sesi Clerk/Facebook hidup di iframe lintas origin; mematikan
-        // cookie pihak ketiga saat slot terbaca "tertaut" padahal sesi
-        // kedaluwarsa membuat login redirect berputar. Bridge JS dan izin
-        // kamera/mikrofon tetap hanya muse.ai, jadi permukaan serangan
-        // tidak ikut melebar.
-        return true;
+        // v1.1.0 isolasi: cookie pihak ketiga hanya selama alur login
+        // (host auth / authFlowActive) atau slot belum tertaut. Sesudah
+        // tertaut dan berada di muse.ai, dimatikan agar pelacak pihak
+        // ketiga tidak mengkorelasikan antar-slot. Bila sesi kedaluwarsa
+        // dan halaman beralih ke host auth, navClass/authFlow menghidupkan
+        // lagi sebelum login ulang.
+        return authFlowActive || !slotLinked || navClass == NAV_AUTH;
     }
 
     /**
@@ -1854,5 +1854,121 @@ public final class Features {
                .append(e.getKey()).append('\t').append(e.getValue()).append('\n');
         }
         return out.toString();
+    }
+
+    /**
+     * Cookie terstruktur dari cookies.txt Netscape: tiap baris hasil
+     * {domain, path, secure(1/0), expiryEpochSec, nama, nilai, httpOnly(1/0)}.
+     * Domain asal dipertahankan persis (termasuk titik awal untuk cookie
+     * domain-wide). Hanya domain dan subdomainnya yang diambil; cookie
+     * kedaluwarsa dilewati. Murni, teruji harness.
+     */
+    public static List<String[]> parseCookiesStructured(String text, String domain, long nowSec) {
+        List<String[]> out = new ArrayList<>();
+        if (text == null || domain == null || domain.isEmpty()) return out;
+        String want = domain.toLowerCase(Locale.US);
+        for (String raw : text.split("\\r?\\n")) {
+            String line = raw.trim();
+            if (line.isEmpty()) continue;
+            boolean httpOnly = false;
+            if (line.startsWith("#HttpOnly_")) {
+                httpOnly = true;
+                line = line.substring("#HttpOnly_".length());
+            } else if (line.startsWith("#")) continue;
+            String[] f = line.split("\\t", -1);
+            if (f.length < 7) continue;
+            String host = f[0].trim().toLowerCase(Locale.US);
+            String bare = host.startsWith(".") ? host.substring(1) : host;
+            if (!bare.equals(want) && !bare.endsWith("." + want)) continue;
+            long expiry = 0;
+            try { expiry = Long.parseLong(f[4].trim()); } catch (Exception ignored) {}
+            if (expiry > 0 && expiry < nowSec) continue;
+            String name = f[5].trim();
+            if (name.isEmpty()) continue;
+            String path = f[2].trim();
+            out.add(new String[]{host, path.isEmpty() ? "/" : path,
+                    "TRUE".equalsIgnoreCase(f[3].trim()) ? "1" : "0",
+                    String.valueOf(expiry), name, f[6].trim(),
+                    httpOnly ? "1" : "0"});
+        }
+        return out;
+    }
+
+    /**
+     * Header Cookie tempelan "a=1; b=2" -> cookie terstruktur host-only
+     * untuk domain (tanpa titik awal), Path=/, Secure, tanpa expiry.
+     */
+    public static List<String[]> parseCookieHeader(String header, String domain) {
+        List<String[]> out = new ArrayList<>();
+        if (header == null || domain == null || domain.isEmpty()) return out;
+        java.util.LinkedHashMap<String, String> map = new java.util.LinkedHashMap<>();
+        for (String pair : header.split(";")) {
+            String p = pair.trim();
+            int eq = p.indexOf('=');
+            if (eq <= 0) continue;
+            String name = p.substring(0, eq).trim();
+            if (!name.isEmpty()) map.put(name, p.substring(eq + 1).trim());
+        }
+        for (java.util.Map.Entry<String, String> e : map.entrySet())
+            out.add(new String[]{domain.toLowerCase(Locale.US), "/", "1", "0",
+                    e.getKey(), e.getValue(), "0"});
+        return out;
+    }
+
+    /**
+     * Parser URL proxy murni: http://user:pass@host:port,
+     * socks5://host:port, host:port:user:pass, [ipv6]:port.
+     * Hasil {type, host, port, user, pass} atau null bila tidak sah.
+     * User/pass URL-decode (%40 dsb). Murni, teruji harness.
+     */
+    public static String[] parseProxyUrl(String text) {
+        if (text == null) return null;
+        String t = text.trim();
+        if (t.isEmpty()) return null;
+        String type = "http", host = "", user = "", pass = "";
+        int port = 0;
+        try {
+            if (t.contains("://")) {
+                java.net.URI uri = new java.net.URI(t);
+                String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.US);
+                if ("socks5".equals(scheme) || "socks".equals(scheme)) type = "socks5";
+                else if (!"http".equals(scheme) && !"https".equals(scheme)) return null;
+                host = uri.getHost() == null ? "" : uri.getHost();
+                port = uri.getPort();
+                String ui = uri.getRawUserInfo();
+                if (ui != null) {
+                    int c = ui.indexOf(':');
+                    user = urlDecode(c >= 0 ? ui.substring(0, c) : ui);
+                    pass = c >= 0 ? urlDecode(ui.substring(c + 1)) : "";
+                }
+            } else if (t.startsWith("[")) {
+                int close = t.indexOf(']');
+                if (close < 0 || close + 1 >= t.length() || t.charAt(close + 1) != ':') return null;
+                host = t.substring(1, close);
+                String[] parts = t.substring(close + 2).split(":", -1);
+                port = Integer.parseInt(parts[0].trim());
+                if (parts.length > 1) user = parts[1].trim();
+                if (parts.length > 2)
+                    pass = String.join(":", java.util.Arrays.copyOfRange(parts, 2, parts.length));
+            } else {
+                String[] parts = t.split(":", -1);
+                if (parts.length < 2) return null;
+                host = parts[0].trim();
+                port = Integer.parseInt(parts[1].trim());
+                if (parts.length > 2) user = parts[2].trim();
+                if (parts.length > 3)
+                    pass = String.join(":", java.util.Arrays.copyOfRange(parts, 3, parts.length));
+            }
+        } catch (Exception e) { return null; }
+        host = host.trim().toLowerCase(Locale.US);
+        if (host.startsWith("[") && host.endsWith("]"))
+            host = host.substring(1, host.length() - 1);
+        if (host.isEmpty() || host.contains("/") || host.contains(" ")
+                || port < 1 || port > 65535) return null;
+        return new String[]{type, host, String.valueOf(port), user, pass};
+    }
+    private static String urlDecode(String s) {
+        try { return java.net.URLDecoder.decode(s, "UTF-8"); }
+        catch (Exception e) { return s; }
     }
 }
