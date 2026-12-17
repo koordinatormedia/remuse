@@ -2618,6 +2618,19 @@ public class MainActivity extends Activity {
         Ui.setIconText(gp, Ui.I_GLOBE, t("Proxy semua akun", "Proxy for all accounts"));
         gp.setOnClickListener(v -> proxyDialog("global", t("Semua akun", "All accounts")));
         proxy.addView(gp);
+        proxy.addView(choiceRow(t("Timezone halaman Muse (berlaku saat akun dibuka ulang)",
+                        "Muse page timezone (applies when the account is reopened)"),
+                new String[][]{{"", t("Ikuti HP", "Follow phone")},
+                        {"America/Los_Angeles", "Los Angeles (AS Barat)"},
+                        {"America/Denver", "Denver (AS Gunung)"},
+                        {"America/Chicago", "Chicago (AS Tengah)"},
+                        {"America/New_York", "New York (AS Timur)"},
+                        {"UTC", "UTC"},
+                        {"Europe/London", "London"},
+                        {"Asia/Jakarta", "Jakarta (WIB)"},
+                        {"Asia/Singapore", "Singapura"},
+                        {"Asia/Tokyo", "Tokyo"}},
+                "timezone_override", ""));
         proxy.addView(choiceRow(t("Tes proxy berkala (saat aplikasi dibuka; gilir bila gagal dan gilir otomatis menyala)",
                         "Periodic proxy test (on app open; rotates on failure when auto-rotate is on)"),
                 new String[][]{{"0", t("Mati", "Off")}, {"6", "6 " + t("jam", "hours")},

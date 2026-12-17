@@ -567,6 +567,34 @@ public abstract class BaseAccountActivity extends Activity {
         }, 8000);
     }
 
+    /**
+     * Override timezone halaman Muse sesuai pengaturan (mis. mengikuti
+     * lokasi proxy). Kosong = ikuti HP. Menimpa Intl.DateTimeFormat dan
+     * Date.getTimezoneOffset di halaman muse.ai saja.
+     */
+    private void applyTimezoneOverride(WebView v, String url) {
+        try {
+            String tz = Store.setting(this, "timezone_override", "");
+            if (tz.isEmpty() || url == null || !isMuseUrl(url)) return;
+            if (!tz.matches("[A-Za-z0-9/_+-]+")) return;
+            String js = "(function(){try{var TZ='" + tz + "';"
+                    + "var Orig=Intl.DateTimeFormat;"
+                    + "Intl.DateTimeFormat=function(l,o){o=o||{};if(!o.timeZone)o.timeZone=TZ;"
+                    + "return new Orig(l,o);};"
+                    + "Intl.DateTimeFormat.prototype=Orig.prototype;"
+                    + "Intl.DateTimeFormat.supportedLocalesOf=Orig.supportedLocalesOf;"
+                    + "var ro=Orig.prototype.resolvedOptions;"
+                    + "Orig.prototype.resolvedOptions=function(){var r=ro.call(this);r.timeZone=TZ;return r;};"
+                    + "Date.prototype.getTimezoneOffset=function(){"
+                    + "var d=new Date(this.getTime());"
+                    + "var s=d.toLocaleString('en-US',{timeZone:TZ});"
+                    + "var u=d.toLocaleString('en-US',{timeZone:'UTC'});"
+                    + "return Math.round((new Date(u)-new Date(s))/60000);};"
+                    + "}catch(e){}})()";
+            v.evaluateJavascript(js, null);
+        } catch (Exception ignored) {}
+    }
+
     // ---------- proxy per proses ----------
     private void applyProxy() {
         try {
@@ -1128,6 +1156,7 @@ public abstract class BaseAccountActivity extends Activity {
             }
             @Override public void onPageStarted(WebView v, String url, Bitmap favicon) {
                 syncBridges(v, url);
+                applyTimezoneOverride(v, url);
                 if (url == null || url.equals("about:blank")) return;
                 Uri uri = Uri.parse(url);
                 int nav = classify(uri);
@@ -1175,6 +1204,7 @@ public abstract class BaseAccountActivity extends Activity {
                 }
                 pageReady = true;
                 updateOriginLabel(url);
+                applyTimezoneOverride(v, url);
                 if (!isMuseUrl(url)) return; // probe/hook hanya di halaman Muse
                 v.evaluateJavascript(Js.BLOB_HOOK, null);
                 ui.postDelayed(() -> { if (web != null && isMuseUrl(web.getUrl())) web.evaluateJavascript(Js.AVATAR_PROBE, null); }, 2500);
