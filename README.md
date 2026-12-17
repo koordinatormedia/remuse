@@ -16,5 +16,3 @@ Solid (subset).
   bertanda tangan debug untuk pengujian pribadi.
 
 Lihat [SPEC.md](SPEC.md) untuk rincian fitur dan batasannya.
-# remuse
-# remuse
