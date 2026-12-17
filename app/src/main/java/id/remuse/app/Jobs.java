@@ -510,6 +510,7 @@ public final class Jobs {
         if (slot < 1 || slot > Store.SLOT_TOTAL) return;
         String kind = "send".equals(probe) ? "send" : "detect";
         boolean[] becameBroken = {false};
+        int[] failStreak = {0};
         Store.withLock(ctx, "selector_health.json", () -> {
             try {
                 JSONObject all = selectorHealth(ctx);
@@ -524,6 +525,12 @@ public final class Jobs {
                 rec.put("ok", ok);
                 rec.put("detail", Features.capText(detail, Features.EVENT_DETAIL_MAX));
                 mine.put(kind, rec);
+                // Rentetan kegagalan beruntun: satu kegagalan bisa sesaat
+                // (halaman belum termuat); tiga beruntun lebih mungkin
+                // berarti struktur muse.ai berubah.
+                int streak = ok ? 0 : mine.optInt("failStreak", 0) + 1;
+                mine.put("failStreak", streak);
+                failStreak[0] = streak;
                 mine.put("at", now);
                 mine.put("detail", Features.capText(detail, Features.EVENT_DETAIL_MAX));
                 int state = selectorStateOf(mine, now);
@@ -540,15 +547,19 @@ public final class Jobs {
                 Store.putJson(ctx, "selector_health.json", out);
                 becameBroken[0] = state == Features.SELECTOR_BROKEN
                         && prevState != Features.SELECTOR_BROKEN
-                        && prevState != Features.SELECTOR_UNKNOWN;
+                        && prevState != Features.SELECTOR_UNKNOWN
+                        && streak >= 3;
             } catch (Exception ignored) {}
         });
         if (becameBroken[0]) {
             Scheduler.notifyTap(ctx,
-                    Store.t(ctx, "Pemeriksaan halaman gagal", "Page check failed"),
+                    Store.t(ctx, "Kemungkinan struktur muse.ai berubah",
+                            "muse.ai layout may have changed"),
                     Store.displayName(ctx, slot) + Store.t(ctx,
-                            ": kolom chat/tombol kirim tidak terdeteksi. Buka Diagnostik untuk rinciannya.",
-                            ": chat field/send button not detected. Open Diagnostics for details."),
+                            ": kolom chat/tombol kirim gagal terdeteksi " + failStreak[0]
+                                    + " kali beruntun. Fitur broadcast/monitor mungkin terganggu. Buka Diagnostik untuk rinciannya.",
+                            ": chat field/send button failed detection " + failStreak[0]
+                                    + " times in a row. Broadcast/monitor features may be affected. Open Diagnostics for details."),
                     "open_diagnostics");
         }
     }
