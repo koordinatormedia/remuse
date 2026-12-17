@@ -94,7 +94,7 @@ public class MainActivity extends Activity {
     // Sengaja kosong: repo tujuan belum dibuat. Isi setelah repo Remuse
     // siap dan merilis APK bernama remuse-v<versi>.apk; selama kosong,
     // cek pembaruan menunjuk repo Remuse.
-    private static final String UPDATE_REPO = "babarohman/remuse";
+    private static final String UPDATE_REPO = "koordinatormedia/remuse";
 
     String appVersion() {
         try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; }
