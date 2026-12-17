@@ -15,7 +15,7 @@ public final class Features {
     // Alpha minimum permukaan kaca agar teks >=4,5:1 pada kasus terburuk:
     // terang = kaca putih di atas wallpaper hitam, gelap = kaca gelap
     // di atas wallpaper putih (better-accessibility / ui-ux-pro-max).
-    public static final double GLASS_LIGHT_ALPHA_MIN = 0.72;
+    public static final double GLASS_LIGHT_ALPHA_MIN = 0.80;
     public static final double GLASS_DARK_ALPHA_MIN = 0.65;
     /** Muted terang khusus glass (lebih gelap dari MUTED_LIGHT D1). */
     public static final int GLASS_MUTED_LIGHT = 0x2F4E73;
