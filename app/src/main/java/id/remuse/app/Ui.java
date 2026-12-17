@@ -811,24 +811,20 @@ public final class Ui {
         });
         root.requestApplyInsets();
     }
-    /** Logo Remuse gambar sendiri: kotak biru transparan membulat + huruf R putih. */
+    /** Logo Remuse: ikon aplikasi resmi (bola orbit), sudut membulat. */
     public static ImageView logo(Context c, int sizeDp) {
         ImageView iv = new ImageView(c);
         int s = dp(c, sizeDp);
         iv.setLayoutParams(new LinearLayout.LayoutParams(s, s));
         iv.setContentDescription("Remuse");
-        int px = 192;
-        Bitmap bmp = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888);
-        android.graphics.Canvas cv = new android.graphics.Canvas(bmp);
-        android.graphics.Paint p = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
-        p.setShader(new android.graphics.LinearGradient(0, 0, px, px, VIOLET, VIOLET_END,
-                android.graphics.Shader.TileMode.CLAMP));
-        cv.drawRoundRect(0, 0, px, px, px * 0.30f, px * 0.30f, p);
-        p.setShader(null); p.setColor(Color.WHITE);
-        p.setTextSize(px * 0.58f); p.setTextAlign(android.graphics.Paint.Align.CENTER);
-        p.setTypeface(inter(c, W_BOLD));
-        cv.drawText("R", px / 2f, px * 0.71f, p);
-        iv.setImageBitmap(bmp);
+        iv.setImageResource(R.mipmap.ic_launcher);
+        iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        iv.setClipToOutline(true);
+        iv.setOutlineProvider(new android.view.ViewOutlineProvider() {
+            @Override public void getOutline(android.view.View v, android.graphics.Outline o) {
+                o.setRoundRect(0, 0, v.getWidth(), v.getHeight(), v.getWidth() * 0.30f);
+            }
+        });
         return iv;
     }
     /** Tombol ikon lingkaran (header): label lewat contentDescription + tooltip. */
