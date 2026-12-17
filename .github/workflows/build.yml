@@ -3,6 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
+    tags: ['v*']
 permissions:
   contents: read
 concurrency:
@@ -11,6 +12,8 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -72,3 +75,27 @@ jobs:
           name: remuse-release-apk
           path: app/build/outputs/apk/release/*.apk
           if-no-files-found: error
+
+      - name: Terbitkan GitHub Release (khusus tag v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          APK=$(find app/build/outputs/apk/release -name "*.apk" | head -1)
+          test -n "$APK"
+          cp "$APK" "remuse-${GITHUB_REF_NAME}.apk"
+          cat > /tmp/catatan-rilis.md <<'EOF'
+          Rilis pertama Remuse — wadah multi-akun Muse AI untuk Android.
+
+          - 20 slot akun terisolasi, ganti akun cepat
+          - Broadcast, Muse Talk, monitor pemakaian, notifikasi pesan baru
+          - Proxy per akun (password terenkripsi Keystore)
+          - Impor & ekspor cookies.txt per akun, ekspor/impor sesi terenkripsi
+          - Ikon baru bola orbit, pemulihan WebView mati, mode hemat otomatis mengikuti RAM
+
+          APK ditandatangani keystore resmi; update in-app bekerja mulai rilis ini.
+          EOF
+          gh release create "$GITHUB_REF_NAME" "remuse-${GITHUB_REF_NAME}.apk" \
+            --title "Remuse ${GITHUB_REF_NAME}" \
+            --notes-file /tmp/catatan-rilis.md
