@@ -121,6 +121,29 @@ public final class FeaturesHarness {
         eq(Features.warmCapForRam(8L * 1024 * 1024 * 1024, false, 5), 5, "warmCap normal");
         eq(Features.warmCapForRam(8L * 1024 * 1024 * 1024, false, 3), 3, "warmCap manual lebih kecil");
         eq(Features.warmCapForRam(0, false, 5), 5, "warmCap RAM tak diketahui");
+        // v1.1.0 cookie terstruktur: domain asal dipertahankan
+        java.util.List<String[]> rows = Features.parseCookiesStructured(cookiesTxt, "muse.ai", 1700000000L);
+        eq(rows.size(), 3, "cookie terstruktur jumlah");
+        eq(rows.get(0)[0], ".muse.ai", "cookie terstruktur domain titik");
+        eq(rows.get(0)[4] + "=" + rows.get(0)[5], "session=abc123", "cookie terstruktur nilai");
+        eq(rows.get(1)[6], "1", "cookie terstruktur httpOnly");
+        eq(rows.get(2)[0], "www.muse.ai", "cookie terstruktur subdomain");
+        eq(rows.get(2)[3], "0", "cookie terstruktur expiry sesi");
+        java.util.List<String[]> hdr = Features.parseCookieHeader("a=1; b=2; a=3", "muse.ai");
+        eq(hdr.size(), 2, "header cookie jumlah");
+        eq(hdr.get(0)[0] + " " + hdr.get(0)[4] + "=" + hdr.get(0)[5], "muse.ai a=3", "header cookie terakhir menang");
+        eq(Features.parseCookieHeader("", "muse.ai").size(), 0, "header cookie kosong");
+        // v1.1.0 parser URL proxy
+        String[] pu = Features.parseProxyUrl("http://user:p%40ss@43.153.46.195:28173");
+        eq(pu[0] + " " + pu[1] + " " + pu[2] + " " + pu[3] + " " + pu[4],
+                "http 43.153.46.195 28173 user p@ss", "proxy url http auth");
+        String[] ps = Features.parseProxyUrl("socks5://127.0.0.1:1080");
+        eq(ps[0] + " " + ps[1] + " " + ps[2], "socks5 127.0.0.1 1080", "proxy url socks5");
+        String[] pl = Features.parseProxyUrl("proxy.contoh.com:8080:u:p:q");
+        eq(pl[1] + " " + pl[2] + " " + pl[4], "proxy.contoh.com 8080 p:q", "proxy baris host port user pass");
+        eq(Features.parseProxyUrl("http://host-tanpa-port"), null, "proxy url tanpa port ditolak");
+        eq(Features.parseProxyUrl("ftp://host:21"), null, "proxy url skema asing ditolak");
+        eq(Features.parseProxyUrl(""), null, "proxy url kosong");
         // --- v1.9.0 Liquid Glass cair: matematika spring/sheen/jelly ---
         eq(Features.liquidClamp01(-1), 0.0, "clamp01 bawah");
         eq(Features.liquidClamp01(2), 1.0, "clamp01 atas");
@@ -308,7 +331,7 @@ public final class FeaturesHarness {
         eq(Features.thirdPartyCookiesWanted(Features.NAV_AUTH, true, false), true, "cookie auth host");
         eq(Features.thirdPartyCookiesWanted(Features.NAV_MUSE, false, false), true, "cookie belum tertaut");
         eq(Features.thirdPartyCookiesWanted(Features.NAV_MUSE, true, true), true, "cookie kembali dari auth");
-        eq(Features.thirdPartyCookiesWanted(Features.NAV_MUSE, true, false), true, "cookie selalu aktif v1.9.5");
+        eq(Features.thirdPartyCookiesWanted(Features.NAV_MUSE, true, false), false, "cookie pihak ketiga mati sesudah tertaut v1.1.0");
         eq(Features.thirdPartyCookiesWanted(Features.NAV_EXTERNAL, false, true), true, "cookie eksternal login aktif");
         // v1.9.5 rantai redirect login tidak diputus (logika Musenatix)
         eq(Features.classifyNav("https", "accounts.muse.ai", "/sign-in"), Features.NAV_AUTH, "nav accounts muse");
