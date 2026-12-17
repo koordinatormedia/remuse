@@ -6,7 +6,7 @@ notifikasi pesan baru, dan ekspor/impor sesi (bisa terenkripsi kata sandi).
 Tampilan biru transparan/kaca (terang dan gelap), ikon Font Awesome Free
 Solid (subset).
 
-- Package: `id.remuse.app` · minSdk 28 · targetSdk 35 · versi 1.0.3
+- Package: `id.remuse.app` · minSdk 28 · targetSdk 35 · versi 1.1.0
 - Java murni, UI programatik, satu dependensi: AndroidX WebKit (ProxyController).
 - Login langsung di halaman muse.ai; aplikasi tidak menyentuh kredensial.
 - Cek pembaruan in-app dari repo GitHub `koordinatormedia/remuse`
