@@ -62,6 +62,7 @@ public class MainActivity extends Activity {
     private int pendingAvatarSlot = -1;
     private String pendingSaf = ""; // export|import
     private int pendingCookiesSlot = -1; // tujuan impor cookies.txt
+    private EditText pendingCookiePasteField; // kolom tempel cookie dialog akun
     private int pendingCookiesExportSlot = -1; // sumber ekspor cookies.txt
     private TextView vpnText;
     private TextView updateText;
@@ -3728,6 +3729,19 @@ public class MainActivity extends Activity {
                 readCookiesTxtFrom(uri);
             } else if (code == 78) { // ekspor cookies.txt
                 writeCookiesTxtTo(uri);
+            } else if (code == 79) { // berkas cookie -> kolom tempel dialog akun
+                new Thread(() -> {
+                    String text = "";
+                    try (InputStream in = getContentResolver().openInputStream(uri)) {
+                        if (in != null) text = readCapped(in, 2_000_000);
+                    } catch (Exception ignored) {}
+                    final String fText = text == null ? "" : text;
+                    ui.post(() -> {
+                        if (pendingCookiePasteField != null && !fText.isEmpty())
+                            pendingCookiePasteField.setText(fText);
+                        else toast(t("Berkas cookie tidak terbaca.", "Cookie file could not be read."));
+                    });
+                }).start();
             } else if (code == 75) { // ekspor pengaturan JSON (tanpa sesi/kata sandi)
                 new Thread(() -> {
                     boolean ok = false;
@@ -3916,6 +3930,26 @@ public class MainActivity extends Activity {
         if (text == null) return rows;
         String trimmed = text.trim();
         if (trimmed.isEmpty()) return rows;
+        if (trimmed.startsWith("[")) {
+            // Format JSON array ekstensi Cookie-Editor:
+            // [{domain, expirationDate, hostOnly, httpOnly, name, path, secure, value}]
+            try {
+                JSONArray arr = new JSONArray(trimmed);
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject c = arr.optJSONObject(i);
+                    if (c == null || c.optString("name", "").isEmpty()) continue;
+                    String domain = c.optString("domain", "muse.ai");
+                    if (!domain.endsWith("muse.ai")) continue;
+                    long exp = c.optLong("expirationDate", c.optLong("expiry", 0));
+                    rows.add(new String[]{domain, c.optString("path", "/"),
+                            c.optBoolean("secure", true) ? "1" : "0",
+                            String.valueOf(exp), c.optString("name", ""),
+                            c.optString("value", ""),
+                            c.optBoolean("httpOnly", false) ? "1" : "0"});
+                }
+            } catch (Exception ignored) {}
+            return rows;
+        }
         if (trimmed.startsWith("{")) {
             try {
                 JSONObject root = new JSONObject(trimmed);
@@ -3931,7 +3965,7 @@ public class MainActivity extends Activity {
                             rows.add(new String[]{c.optString("domain", "muse.ai"),
                                     c.optString("path", "/"),
                                     c.optBoolean("secure", true) ? "1" : "0",
-                                    String.valueOf(c.optLong("expiry", 0)),
+                                    String.valueOf(c.optLong("expiry", c.optLong("expirationDate", 0))),
                                     c.optString("name", ""), c.optString("value", ""), "0"});
                         }
                     }
@@ -4078,6 +4112,15 @@ public class MainActivity extends Activity {
                 "a=1; b=2 / Netscape cookies.txt / JSON", "");
         cookiePaste.setSingleLine(false);
         cookiePaste.setMinLines(3);
+        Button importFile = Ui.button(this,
+                t("Impor cookie dari berkas .txt/.json", "Import cookies from .txt/.json file"), false);
+        importFile.setOnClickListener(v -> {
+            pendingCookiePasteField = cookiePaste;
+            Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            pick.setType("*/*"); pick.addCategory(Intent.CATEGORY_OPENABLE);
+            startActivityForResult(pick, 79);
+        });
+        form.addView(importFile);
         form.addView(Ui.muted(this, t(
                 edit ? "Biarkan kosong agar sesi sekarang tetap. Tempel cookie untuk mengganti sesi akun ini."
                         : "Biarkan kosong untuk masuk setelah membuat akun. Tempel cookie untuk langsung masuk saat akun dibuat dan dibuka.",
