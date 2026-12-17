@@ -9,7 +9,7 @@ Solid (subset).
 - Package: `id.remuse.app` · minSdk 28 · targetSdk 35 · versi 1.13.0
 - Java murni, UI programatik, satu dependensi: AndroidX WebKit (ProxyController).
 - Login langsung di halaman muse.ai; aplikasi tidak menyentuh kredensial.
-- Cek pembaruan in-app dari repo GitHub `babarohman/remuse`
+- Cek pembaruan in-app dari repo GitHub `koordinatormedia/remuse`
   (konstanta `UPDATE_REPO` di `MainActivity.java`).
 - Build rilis lewat GitHub Actions; keystore tetap dibaca dari secret repo
   `REMUSE_*`. Tanpa secret tersebut, workflow membangun APK optimized
