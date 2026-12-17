@@ -1782,4 +1782,40 @@ public final class Features {
     }
     /** Jeda frame yang layak dicatat diagnostik (di atas ~6 frame 60Hz). */
     public static boolean frameGapWorthLogging(long gapMs) { return gapMs >= 100; }
+
+    /**
+     * Parse berkas cookies.txt format Netscape (ekstensi browser seperti
+     * Get cookies.txt LOCALLY): ambil cookie untuk domain dan subdomainnya,
+     * kembalikan "nama=nilai; nama2=nilai2". Baris komentar (#) dilewati,
+     * kecuali awalan #HttpOnly_ yang tetap cookie valid. Cookie kedaluwarsa
+     * (expiry lampau, bukan 0) dilewati. Murni, teruji harness.
+     */
+    public static String parseCookiesTxt(String text, String domain, long nowSec) {
+        if (text == null || domain == null || domain.isEmpty()) return "";
+        String want = domain.toLowerCase(Locale.US);
+        java.util.LinkedHashMap<String, String> map = new java.util.LinkedHashMap<>();
+        for (String raw : text.split("\r?\n")) {
+            String line = raw.trim();
+            if (line.isEmpty()) continue;
+            if (line.startsWith("#HttpOnly_")) line = line.substring("#HttpOnly_".length());
+            else if (line.startsWith("#")) continue;
+            String[] f = line.split("\t", -1);
+            if (f.length < 7) continue;
+            String host = f[0].trim().toLowerCase(Locale.US);
+            if (host.startsWith(".")) host = host.substring(1);
+            if (!host.equals(want) && !host.endsWith("." + want)) continue;
+            long expiry = 0;
+            try { expiry = Long.parseLong(f[4].trim()); } catch (Exception ignored) {}
+            if (expiry > 0 && expiry < nowSec) continue;
+            String name = f[5].trim();
+            String value = f[6].trim();
+            if (!name.isEmpty()) map.put(name, value);
+        }
+        StringBuilder sb = new StringBuilder();
+        for (java.util.Map.Entry<String, String> e : map.entrySet()) {
+            if (sb.length() > 0) sb.append("; ");
+            sb.append(e.getKey()).append("=").append(e.getValue());
+        }
+        return sb.toString();
+    }
 }

@@ -61,6 +61,7 @@ public class MainActivity extends Activity {
     private final Handler ui = new Handler(Looper.getMainLooper());
     private int pendingAvatarSlot = -1;
     private String pendingSaf = ""; // export|import
+    private int pendingCookiesSlot = -1; // tujuan impor cookies.txt
     private TextView vpnText;
     private TextView updateText;
     private String searchQuery = "";
@@ -2295,6 +2296,10 @@ public class MainActivity extends Activity {
         });
         row.addView(imp, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         cookieCard.addView(row);
+        Button impTxt = Ui.button(this, t("Impor cookies.txt ke akun…", "Import cookies.txt to account…"), false);
+        Ui.setIconText(impTxt, Ui.I_IMPORT, t("Impor cookies.txt ke akun…", "Import cookies.txt to account…"));
+        impTxt.setOnClickListener(v -> pickCookiesTxtSlot());
+        cookieCard.addView(impTxt);
         cookieCard.addView(Ui.muted(this, t("Ekspor berisi cookie muse.ai per akun (tanpa kata sandi proxy) dan bisa dienkripsi kata sandi. Jaga berkasnya seperti kata sandi.",
                 "Export contains per-account muse.ai cookies (no proxy passwords) and can be password-encrypted. Guard the file like a password."), 12));
         content.addView(cookieCard);
@@ -4014,6 +4019,8 @@ public class MainActivity extends Activity {
                 writeExportTo(uri);
             } else if (code == 71) { // import SAF
                 readImportFrom(uri);
+            } else if (code == 77) { // impor cookies.txt
+                readCookiesTxtFrom(uri);
             } else if (code == 75) { // ekspor pengaturan JSON (tanpa sesi/kata sandi)
                 new Thread(() -> {
                     boolean ok = false;
@@ -4176,6 +4183,59 @@ public class MainActivity extends Activity {
         Bitmap cropped = Bitmap.createBitmap(bmp, (bmp.getWidth() - side) / 2, (bmp.getHeight() - side) / 2, side, side);
         return Bitmap.createScaledBitmap(cropped, size, size, true);
     }
+    /** Pilih akun tujuan lalu berkas cookies.txt (format Netscape browser). */
+    private void pickCookiesTxtSlot() {
+        String[] items = new String[Store.SLOT_TOTAL];
+        for (int i = 1; i <= Store.SLOT_TOTAL; i++)
+            items[i - 1] = Store.displayName(this, i)
+                    + (Store.slotUsed(this, i) ? t(" (tertaut, akan ditimpa)", " (linked, will be overwritten)") : "");
+        Ui.dialog(this).setTitle(t("Impor cookies.txt ke akun", "Import cookies.txt to account"))
+                .setItems(items, (d, which) -> {
+                    pendingCookiesSlot = which + 1;
+                    Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                    pick.setType("*/*"); pick.addCategory(Intent.CATEGORY_OPENABLE);
+                    startActivityForResult(pick, 77);
+                })
+                .setNegativeButton(t("Batal", "Cancel"), null).show();
+    }
+
+    private void readCookiesTxtFrom(Uri uri) {
+        int slot = pendingCookiesSlot;
+        pendingCookiesSlot = -1;
+        if (slot < 1 || slot > Store.SLOT_TOTAL) {
+            toast(t("Akun tujuan hilang. Ulangi impor cookies.txt.", "Destination account lost. Repeat the cookies.txt import."));
+            return;
+        }
+        toast(t("Membaca cookies.txt…", "Reading cookies.txt…"));
+        new Thread(() -> {
+            String cookie = "";
+            try (InputStream in = getContentResolver().openInputStream(uri)) {
+                if (in != null) {
+                    String text = readCapped(in, 2_000_000);
+                    cookie = Features.parseCookiesTxt(text, "muse.ai",
+                            System.currentTimeMillis() / 1000);
+                }
+            } catch (Exception ignored) {}
+            final String fCookie = cookie;
+            ui.post(() -> {
+                if (fCookie.isEmpty()) {
+                    toast(t("Tidak ada cookie muse.ai yang berlaku di berkas itu. Pastikan ekspor cookies.txt dari muse.ai dan belum kedaluwarsa.",
+                            "No valid muse.ai cookies in that file. Make sure it is a cookies.txt export from muse.ai and not expired."));
+                    return;
+                }
+                try {
+                    JSONObject o = new JSONObject();
+                    o.put("slot", slot);
+                    o.put("cookie", fCookie);
+                    Store.putJson(this, "import_" + slot + ".json", o);
+                } catch (Exception ignored) {}
+                startJob("import", "", List.of(slot));
+                toast(t("Cookie dipasang ke ", "Cookies applied to ") + Store.displayName(this, slot)
+                        + t(", membuka akun untuk verifikasi login…", ", opening the account to verify login…"));
+            });
+        }).start();
+    }
+
     private void importSessions(JSONObject root) {
         JSONArray slots = root.optJSONArray("slots");
         if (slots == null || slots.length() == 0) {
