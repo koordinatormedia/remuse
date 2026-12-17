@@ -95,6 +95,18 @@ public final class FeaturesHarness {
         eq(Features.contrastRatio(0x000000, 0xFFFFFF) > 20.0, true, "kontras hitam putih");
         eq(Features.composite(0xFFFFFF, 1.0, 0x000000), 0xFFFFFF, "composite opaque");
         eq(Features.composite(0xFFFFFF, 0.0, 0x123456), 0x123456, "composite transparan");
+        String cookiesTxt = "# Netscape HTTP Cookie File\n"
+                + ".muse.ai\tTRUE\t/\tTRUE\t9999999999\tsession\tabc123\n"
+                + "#HttpOnly_.muse.ai\tTRUE\t/\tTRUE\t9999999999\tauth\txyz\n"
+                + "www.muse.ai\tFALSE\t/\tTRUE\t0\tpref\tdark\n"
+                + ".google.com\tTRUE\t/\tTRUE\t9999999999\tSID\tnope\n"
+                + ".muse.ai\tTRUE\t/\tTRUE\t1000000000\told\texpired\n"
+                + "baris rusak tanpa tab\n";
+        eq(Features.parseCookiesTxt(cookiesTxt, "muse.ai", 1700000000L),
+                "session=abc123; auth=xyz; pref=dark", "cookies.txt muse.ai");
+        eq(Features.parseCookiesTxt("", "muse.ai", 0), "", "cookies.txt kosong");
+        eq(Features.parseCookiesTxt(cookiesTxt, "google.com", 1700000000L),
+                "SID=nope", "cookies.txt domain lain");
         // --- v1.9.0 Liquid Glass cair: matematika spring/sheen/jelly ---
         eq(Features.liquidClamp01(-1), 0.0, "clamp01 bawah");
         eq(Features.liquidClamp01(2), 1.0, "clamp01 atas");
