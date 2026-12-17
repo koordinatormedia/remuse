@@ -4450,32 +4450,101 @@ public class MainActivity extends Activity {
     }
     /** Tes satu proxy di thread latar; callback(ok, ipAtauPesan) di thread UI.
      *  Tes diserialkan: Authenticator global tidak tertukar antar-tes paralel. */
+    /**
+     * Tes proxy HTTP manual lewat socket CONNECT + Proxy-Authorization.
+     * HttpURLConnection/Authenticator di Android tidak andal untuk auth
+     * proxy pada tunnel HTTPS (407 tidak diteruskan ke Authenticator),
+     * sehingga tes lama gagal walau proxy dan kredensial benar.
+     */
+    private String testHttpProxyManual(String host, int port, String user, String pass) throws Exception {
+        try (java.net.Socket sock = new java.net.Socket()) {
+            sock.connect(new java.net.InetSocketAddress(host, port), 12000);
+            sock.setSoTimeout(12000);
+            StringBuilder req = new StringBuilder();
+            req.append("CONNECT api.ipify.org:443 HTTP/1.1\r\n");
+            req.append("Host: api.ipify.org:443\r\n");
+            if (!user.isEmpty()) {
+                String cred = android.util.Base64.encodeToString(
+                        (user + ":" + pass).getBytes(StandardCharsets.UTF_8),
+                        android.util.Base64.NO_WRAP);
+                req.append("Proxy-Authorization: Basic ").append(cred).append("\r\n");
+            }
+            req.append("Proxy-Connection: keep-alive\r\n\r\n");
+            sock.getOutputStream().write(req.toString().getBytes(StandardCharsets.UTF_8));
+            sock.getOutputStream().flush();
+            // Baca header respons CONNECT sampai baris kosong.
+            java.io.InputStream in = sock.getInputStream();
+            StringBuilder head = new StringBuilder();
+            int matched = 0;
+            while (matched < 4) {
+                int c = in.read();
+                if (c < 0) break;
+                head.append((char) c);
+                matched = (c == '\r' && (matched == 0 || matched == 2)) ? matched + 1
+                        : (c == '\n' && (matched == 1 || matched == 3)) ? matched + 1 : 0;
+                if (head.length() > 8192) break;
+            }
+            String status = head.toString().split("\r\n", 2)[0];
+            if (!status.contains(" 200"))
+                throw new Exception("CONNECT ditolak: " + status);
+            javax.net.ssl.SSLSocketFactory f =
+                    (javax.net.ssl.SSLSocketFactory) javax.net.ssl.SSLSocketFactory.getDefault();
+            try (javax.net.ssl.SSLSocket tls = (javax.net.ssl.SSLSocket)
+                    f.createSocket(sock, "api.ipify.org", 443, true)) {
+                tls.setSoTimeout(12000);
+                tls.startHandshake();
+                String get = "GET / HTTP/1.1\r\nHost: api.ipify.org\r\n"
+                        + "User-Agent: RemusePro/" + appVersion() + "\r\nConnection: close\r\n\r\n";
+                tls.getOutputStream().write(get.getBytes(StandardCharsets.UTF_8));
+                tls.getOutputStream().flush();
+                String raw = readCapped(tls.getInputStream(), 4096);
+                if (raw == null) throw new Exception("response too large");
+                int split = raw.indexOf("\r\n\r\n");
+                String body = split >= 0 ? raw.substring(split + 4) : raw;
+                // Tangani chunked sederhana: ambil baris yang mirip alamat IP.
+                for (String line : body.split("\r?\n")) {
+                    String t = line.trim();
+                    if (t.matches("[0-9a-fA-F:.]{3,45}") && (t.contains(".") || t.contains(":")))
+                        return t;
+                }
+                throw new Exception("IP keluar tidak terbaca");
+            }
+        }
+    }
+
     private void testProxyAsync(JSONObject p, java.util.function.BiConsumer<Boolean, String> done) {
         new Thread(() -> {
             boolean ok = false; String detail = "";
             synchronized (PROXY_TEST_LOCK) {
                 try {
                     String user = p.optString("user", ""), pass = p.optString("pass", "");
-                    if (!user.isEmpty()) java.net.Authenticator.setDefault(new java.net.Authenticator() {
-                        @Override protected java.net.PasswordAuthentication getPasswordAuthentication() {
-                            return new java.net.PasswordAuthentication(user, pass.toCharArray());
+                    if ("socks5".equals(p.optString("type", "http"))) {
+                        if (!user.isEmpty()) java.net.Authenticator.setDefault(new java.net.Authenticator() {
+                            @Override protected java.net.PasswordAuthentication getPasswordAuthentication() {
+                                return new java.net.PasswordAuthentication(user, pass.toCharArray());
+                            }
+                        });
+                        java.net.Proxy proxy = new java.net.Proxy(java.net.Proxy.Type.SOCKS,
+                                new java.net.InetSocketAddress(p.optString("host", ""), p.optInt("port", 0)));
+                        HttpURLConnection conn = (HttpURLConnection) new URL("https://api.ipify.org").openConnection(proxy);
+                        conn.setConnectTimeout(12000); conn.setReadTimeout(12000);
+                        conn.setRequestProperty("User-Agent", "RemusePro/" + appVersion());
+                        try (InputStream in = conn.getInputStream()) {
+                            String raw = readCapped(in, 4096);
+                            if (raw == null) throw new Exception("response too large");
+                            detail = raw.trim(); ok = true;
                         }
-                    });
-                    java.net.Proxy proxy = new java.net.Proxy(
-                            "socks5".equals(p.optString("type", "http"))
-                                    ? java.net.Proxy.Type.SOCKS : java.net.Proxy.Type.HTTP,
-                            new java.net.InetSocketAddress(p.optString("host", ""), p.optInt("port", 0)));
-                    HttpURLConnection conn = (HttpURLConnection) new URL("https://api.ipify.org").openConnection(proxy);
-                    conn.setConnectTimeout(12000); conn.setReadTimeout(12000);
-                    conn.setRequestProperty("User-Agent", "RemusePro/" + appVersion());
-                    try (InputStream in = conn.getInputStream()) {
-                        String raw = readCapped(in, 4096);
-                        if (raw == null) throw new Exception("response too large");
-                        detail = raw.trim(); ok = true;
+                    } else {
+                        detail = testHttpProxyManual(p.optString("host", ""), p.optInt("port", 0), user, pass);
+                        ok = true;
                     }
                 } catch (Exception e) {
-                    detail = t("tidak terhubung. Periksa host, port, tipe, dan kredensial proxy.",
-                            "could not connect. Check proxy host, port, type, and credentials.");
+                    String m = e.getMessage();
+                    detail = (m != null && m.contains("407"))
+                            ? t("proxy menolak kredensial (407). Periksa username/password proxy.",
+                                "proxy rejected the credentials (407). Check the proxy username/password.")
+                            : t("tidak terhubung. Periksa host, port, tipe, dan kredensial proxy.",
+                                "could not connect. Check proxy host, port, type, and credentials.");
                 } finally {
                     try { java.net.Authenticator.setDefault(null); } catch (Exception ignored) {}
                 }
