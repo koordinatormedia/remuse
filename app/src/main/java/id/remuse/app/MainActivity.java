@@ -365,6 +365,7 @@ public class MainActivity extends Activity {
         if (!firstUnlockDone) {
             firstUnlockDone = true;
             Store.recoverUsedSlots(this); // v1.9.1: flag tertaut dari metadata slot
+            migrateGlobalProxyOnce();
             if ("1".equals(Store.setting(this, "keepalive", "0"))) startKeepAlive();
             Scheduler.rearmAll(this);
             Jobs.kick(this);
@@ -690,7 +691,7 @@ public class MainActivity extends Activity {
         fabAdd.setElevation(Ui.dp(this, 6));
         fabAdd.setOnClickListener(v -> {
             Ui.haptic(v);
-            addAccountDialog();
+            accountDialog(-1, false);
         });
         root.addView(fabAdd);
         root.addView(header);
@@ -1414,6 +1415,40 @@ public class MainActivity extends Activity {
         if (relogin) i.putExtra("relogin", true);
         startActivity(i);
     }
+    /**
+     * Migrasi sekali (v1.1.0): proxy global lama disalin ke slot tertaut
+     * yang belum punya proxy sendiri, lalu global dimatikan. Proxy kini
+     * hanya diatur di dialog akun, tidak dobel di Pengaturan.
+     */
+    private void migrateGlobalProxyOnce() {
+        if ("1".equals(Store.setting(this, "proxy_global_migrated", "0"))) return;
+        Store.setSetting(this, "proxy_global_migrated", "1");
+        Store.setSetting(this, "proxy_test_hours", "0");
+        JSONObject g = Store.proxyRaw(this, "global");
+        if (!g.optBoolean("enabled", false) || g.optString("host", "").isEmpty()) return;
+        int copied = 0;
+        for (int slot = 1; slot <= Store.SLOT_TOTAL; slot++) {
+            if (!Store.slotUsed(this, slot)) continue;
+            JSONObject own = Store.proxyRaw(this, "slot" + slot);
+            if (own.optBoolean("enabled", false)) continue;
+            try {
+                Store.saveProxy(this, "slot" + slot, new JSONObject(g.toString()));
+                Store.slotEvent(this, slot, "proxy_migrated",
+                        t("proxy global lama disalin ke akun ini; atur selanjutnya lewat Edit akun",
+                                "the old global proxy was copied to this account; manage it via Edit account"));
+                copied++;
+            } catch (Exception ignored) {}
+        }
+        try {
+            JSONObject off = new JSONObject(g.toString());
+            off.put("enabled", false);
+            Store.saveProxy(this, "global", off);
+        } catch (Exception ignored) {}
+        if (copied > 0) toast(t("Proxy global lama disalin ke ", "Old global proxy copied to ")
+                + copied + t(" akun. Selanjutnya atur proxy lewat Edit akun.",
+                        " accounts. Manage proxies via Edit account from now on."));
+    }
+
     /** Menu akun berkelompok; Reset terpisah di kelompok terakhir. */
     private void slotMenu(int slot) {
         String[] groups = {
@@ -1421,7 +1456,7 @@ public class MainActivity extends Activity {
             t("Buka untuk masuk ulang", "Open to sign in again"),
             t("Nama, favorit & urutan", "Name, favorite & order"),
             t("Grup & tag warna", "Group & color tag"),
-            t("Proxy & ambang token", "Proxy & token threshold"),
+            t("Edit akun & ambang token", "Edit account & token threshold"),
             t("Avatar, desktop & pintasan", "Avatar, desktop & shortcut"),
             t("Salin pengaturan ke akun lain", "Copy settings to another account"),
             t("Catatan & riwayat akun", "Account note & history"),
@@ -1448,9 +1483,9 @@ public class MainActivity extends Activity {
                                 t("Grup akun", "Account group"), t("Tag warna", "Color tag")},
                                 new Runnable[]{() -> assignGroup(slot), () -> tagDialog(slot)}); break;
                         case 4: slotSubMenu(slot, new String[]{
-                                t("Proxy akun ini", "Proxy for this account"),
+                                t("Edit akun (nama, proxy, zona waktu, cookie)", "Edit account (name, proxy, timezone, cookies)"),
                                 t("Ambang sisa token", "Low-token threshold")},
-                                new Runnable[]{() -> proxyDialog("slot" + slot, Store.displayName(this, slot)),
+                                new Runnable[]{() -> accountDialog(slot, true),
                                         () -> limitDialog(slot)}); break;
                         case 5: slotSubMenu(slot, new String[]{
                                 t("Pasang avatar khusus", "Set custom avatar"),
@@ -2596,46 +2631,10 @@ public class MainActivity extends Activity {
         content.addView(keep);
 
         LinearLayout proxy = Ui.cardView(this);
-        proxy.addView(Ui.text(this, "Proxy", 17, true));
-        proxy.addView(Ui.muted(this, t("Proxy sendiri per akun (ketuk lama kartu akun), atau satu proxy untuk semua akun di sini. Berlaku saat akun dibuka ulang.",
-                "Your own proxy per account (long-press an account card), or one proxy for all accounts here. Applies when the account is reopened."), 13));
-        JSONObject g = Store.proxyRaw(this, "global");
-        String globalStatus = t("Semua akun: ", "All accounts: ") + (g.optBoolean("enabled", false)
-                ? g.optString("type", "http") + "://" + maskHost(g.optString("host", ""))
-                        + ":" + g.optInt("port")
-                        + ("0".equals(Store.setting(this, "proxy_ok_global", ""))
-                            ? t(" · tes terakhir gagal", " · last test failed")
-                            : "1".equals(Store.setting(this, "proxy_ok_global", ""))
-                            ? t(" · tes terakhir berhasil", " · last test OK") : "")
-                        + (g.optBoolean("failClosed", false)
-                            ? t(" · tanpa sambungan langsung bila gagal", " · no direct fallback on failure") : "")
-                : t("mati", "off"));
-        TextView globalLine = Ui.muted(this, globalStatus, 13);
-        if ("0".equals(Store.setting(this, "proxy_ok_global", "")) && g.optBoolean("enabled", false))
-            globalLine.setTextColor(dangerColor());
-        proxy.addView(globalLine);
-        Button gp = Ui.button(this, t("Proxy semua akun", "Proxy for all accounts"), true);
-        Ui.setIconText(gp, Ui.I_GLOBE, t("Proxy semua akun", "Proxy for all accounts"));
-        gp.setOnClickListener(v -> proxyDialog("global", t("Semua akun", "All accounts")));
-        proxy.addView(gp);
-        proxy.addView(choiceRow(t("Timezone halaman Muse (berlaku saat akun dibuka ulang)",
-                        "Muse page timezone (applies when the account is reopened)"),
-                new String[][]{{"", t("Ikuti HP", "Follow phone")},
-                        {"America/Los_Angeles", "Los Angeles (AS Barat)"},
-                        {"America/Denver", "Denver (AS Gunung)"},
-                        {"America/Chicago", "Chicago (AS Tengah)"},
-                        {"America/New_York", "New York (AS Timur)"},
-                        {"UTC", "UTC"},
-                        {"Europe/London", "London"},
-                        {"Asia/Jakarta", "Jakarta (WIB)"},
-                        {"Asia/Singapore", "Singapura"},
-                        {"Asia/Tokyo", "Tokyo"}},
-                "timezone_override", ""));
-        proxy.addView(choiceRow(t("Tes proxy berkala (saat aplikasi dibuka; gilir bila gagal dan gilir otomatis menyala)",
-                        "Periodic proxy test (on app open; rotates on failure when auto-rotate is on)"),
-                new String[][]{{"0", t("Mati", "Off")}, {"6", "6 " + t("jam", "hours")},
-                        {"12", "12 " + t("jam", "hours")}, {"24", "24 " + t("jam", "hours")}},
-                "proxy_test_hours", "0"));
+        proxy.addView(Ui.text(this, "Proxy & zona waktu", 17, true));
+        proxy.addView(Ui.muted(this, t(
+                "Proxy dan zona waktu diatur per akun di dialog akun saja: ketuk + untuk akun baru, atau tekan lama kartu akun lalu Edit akun. Tidak ada pengaturan proxy global di sini.",
+                "Proxy and timezone are set per account in the account dialog only: tap + for a new account, or long-press an account card and choose Edit account. There is no global proxy setting here."), 13));
         content.addView(proxy);
 
         LinearLayout vpn = Ui.cardView(this);
@@ -3265,89 +3264,6 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) {}
     }
 
-    private String maskHost(String host) {
-        if (host == null || host.isEmpty()) return host == null ? "" : host;
-        return host.contains(":") ? "[" + host + "]" : host;
-    }
-    /** Host proxy valid: hostname, IPv4, atau IPv6 (tanpa skema/path/spasi). */
-    private boolean validProxyHost(String raw) {
-        if (raw == null) return false;
-        String h = raw.trim();
-        if (h.startsWith("[") && h.endsWith("]")) h = h.substring(1, h.length() - 1);
-        if (h.isEmpty() || h.length() > 253 || h.contains(" ") || h.contains("/")
-                || h.contains("@") || h.contains("://")) return false;
-        if (h.contains(":")) // IPv6: grup heksadesimal dipisah titik dua
-            return h.matches("[0-9a-fA-F:]+") && h.contains("::") || h.matches("([0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}");
-        return h.matches("[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?");
-    }
-    private String cleanProxyHost(String raw) {
-        String h = raw == null ? "" : raw.trim();
-        if (h.startsWith("[") && h.endsWith("]")) h = h.substring(1, h.length() - 1);
-        return h;
-    }
-    /** Satu baris proxy: host:port[:user:pass], [ipv6]:port[:user:pass], atau skema://user:pass@host:port. */
-    private JSONObject parseProxyLine(String line, String type) {
-        if (line == null) return null;
-        String text = line.trim();
-        if (text.isEmpty()) return null;
-        String ty = "socks5".equals(type) ? "socks5" : "http";
-        String host = "", user = "", pass = "";
-        int port = 0;
-        try {
-            if (text.contains("://")) {
-                java.net.URI uri = new java.net.URI(text);
-                if ("socks5".equalsIgnoreCase(uri.getScheme())) ty = "socks5";
-                else if (!"http".equalsIgnoreCase(uri.getScheme())
-                        && !"https".equalsIgnoreCase(uri.getScheme())) return null;
-                host = uri.getHost() == null ? "" : uri.getHost();
-                port = uri.getPort();
-                String ui = uri.getUserInfo();
-                if (ui != null) {
-                    int c = ui.indexOf(':');
-                    user = c >= 0 ? ui.substring(0, c) : ui;
-                    pass = c >= 0 ? ui.substring(c + 1) : "";
-                }
-            } else if (text.startsWith("[")) {
-                int close = text.indexOf(']');
-                if (close < 0 || close + 1 >= text.length() || text.charAt(close + 1) != ':') return null;
-                host = text.substring(1, close);
-                String[] parts = text.substring(close + 2).split(":", -1);
-                port = Integer.parseInt(parts[0].trim());
-                if (parts.length > 1) user = parts[1].trim();
-                if (parts.length > 2)
-                    pass = String.join(":", java.util.Arrays.copyOfRange(parts, 2, parts.length));
-            } else {
-                String[] parts = text.split(":", -1);
-                if (parts.length < 2) return null;
-                host = parts[0].trim();
-                port = Integer.parseInt(parts[1].trim());
-                if (parts.length > 2) user = parts[2].trim();
-                if (parts.length > 3)
-                    pass = String.join(":", java.util.Arrays.copyOfRange(parts, 3, parts.length));
-            }
-        } catch (Exception e) { return null; }
-        if (!validProxyHost(host) || port < 1 || port > 65535) return null;
-        try {
-            JSONObject o = new JSONObject();
-            o.put("enabled", true);
-            o.put("type", ty);
-            o.put("host", cleanProxyHost(host));
-            o.put("port", port);
-            o.put("user", user);
-            o.put("pass", pass);
-            return o;
-        } catch (Exception e) { return null; }
-    }
-    private String proxyLineText(JSONObject rp, boolean maskPass) {
-        String host = maskHost(rp.optString("host", ""));
-        StringBuilder sb = new StringBuilder(host).append(":").append(rp.optInt("port", 0));
-        if (!rp.optString("user", "").isEmpty()) {
-            sb.append(":").append(rp.optString("user", "")).append(":");
-            sb.append(maskPass && !rp.optString("pass", "").isEmpty()
-                    ? "••••" : rp.optString("pass", ""));
-        }
-        return sb.toString();
-    }
     /** Tab hangat ditutup agar proxy baru berlaku saat dibuka lagi; yang bekerja dibiarkan + diperingatkan. */
     private void applyProxyToWarmTabs(String key) {
         List<Integer> affected = new ArrayList<>();
@@ -3377,240 +3293,6 @@ public class MainActivity extends Activity {
         else toast(t("Proxy tersimpan. Berlaku saat akun dibuka.", "Proxy saved. Applies when the account is opened."));
     }
 
-    void proxyDialog(String key, String title) {
-        JSONObject p = Store.proxyRaw(this, key);
-        LinearLayout form = Ui.col(this);
-        form.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 16), Ui.dp(this, 8));
-        String lastOk = Store.setting(this, "proxy_ok_" + key, "");
-        if (p.optBoolean("enabled", false) && "0".equals(lastOk)) {
-            TextView fail = Ui.text(this, t("Tes proxy terakhir gagal. Periksa host/port/kredensial, atau gilir ke proxy berikutnya.",
-                    "The last proxy test failed. Check host/port/credentials, or rotate to the next proxy."), 13, true);
-            fail.setTextColor(dangerColor());
-            form.addView(fail);
-        }
-        Switch enabled = addSwitchRow(form, t("Proxy aktif", "Proxy enabled"),
-                p.optBoolean("enabled", false), null);
-        EditText type = labeledField(form, t("Tipe", "Type"), "http / socks5", p.optString("type", "http"));
-        EditText host = labeledField(form, "Host", t("mis. proxy.contoh.com atau [2001:db8::1]",
-                "e.g. proxy.example.com or [2001:db8::1]"), maskHost(p.optString("host", "")));
-        EditText port = labeledField(form, "Port", "8080",
-                p.optInt("port", 0) > 0 ? String.valueOf(p.optInt("port")) : "");
-        port.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
-        EditText user = labeledField(form, t("Nama pengguna (opsional)", "Username (optional)"), "",
-                p.optString("user", ""));
-        EditText pass = labeledField(form, t("Kata sandi (opsional)", "Password (optional)"), "",
-                p.optString("pass", ""));
-        pass.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        // v1.1.0: fail-closed adalah default; fallback direct hanya bila
-        // pengguna eksplisit menyalakannya di sini.
-        Switch failClosed = addSwitchRow(form,
-                t("Bila proxy gagal, sambung langsung saja (fallback, tidak aman)",
-                        "If the proxy fails, connect directly (fallback, unsafe)"),
-                p.optBoolean("allowDirectFallback", false)
-                        || "1".equals(Store.setting(this, "proxy_fallback_" + key, "0")), null);
-        EditText quick = labeledField(form, t("Impor cepat", "Quick import"),
-                "host:port:user:pass", "");
-        TextView error = Ui.muted(this, "", 13);
-        error.setTextColor(dangerColor());
-        Button fill = Ui.button(this, t("Isi dari teks", "Fill from text"), false);
-        Ui.setIconText(fill, Ui.I_IMPORT, t("Isi dari teks", "Fill from text"));
-        fill.setOnClickListener(v -> {
-            JSONObject parsed = parseProxyLine(quick.getText().toString(),
-                    type.getText().toString().trim().toLowerCase(Locale.US));
-            if (parsed == null) {
-                error.setText(t("Format tidak terbaca. Pakai host:port:user:pass, [ipv6]:port:user:pass, atau http://user:pass@host:port.",
-                        "Unreadable format. Use host:port:user:pass, [ipv6]:port:user:pass, or http://user:pass@host:port."));
-                return;
-            }
-            error.setText("");
-            type.setText(parsed.optString("type", "http"));
-            host.setText(maskHost(parsed.optString("host", "")));
-            port.setText(String.valueOf(parsed.optInt("port", 0)));
-            user.setText(parsed.optString("user", ""));
-            pass.setText(parsed.optString("pass", ""));
-            enabled.setChecked(true);
-        });
-        form.addView(fill);
-        TextView testResult = Ui.muted(this, "", 13);
-        String[] testedSignature = {""};
-        boolean[] testedOk = {false};
-        Button test = Ui.button(this, t("Tes calon proxy", "Test candidate proxy"), false);
-        Ui.setIconText(test, Ui.I_BOLT, t("Tes calon proxy", "Test candidate proxy"));
-        test.setOnClickListener(v -> {
-            JSONObject candidate = readProxyCandidate(type, host, port, user, pass, error);
-            if (candidate == null) return;
-            testResult.setText(t("Menguji calon proxy…", "Testing candidate proxy…"));
-            testProxyAsync(candidate, (ok, detail) -> {
-                testedSignature[0] = candidate.toString();
-                testedOk[0] = ok;
-                testResult.setText(ok
-                        ? t("Berhasil · IP keluar ", "OK · outgoing IP ") + detail
-                        : t("Gagal: ", "Failed: ") + detail);
-                testResult.setTextColor(ok ? okColor() : dangerColor());
-            });
-        });
-        form.addView(test);
-        form.addView(testResult);
-        // Daftar giliran: kata sandi ditampilkan tersamar; baris tersamar yang
-        // tidak diubah memulihkan kata sandi aslinya saat disimpan.
-        JSONArray rotList = Store.proxyList(this, key);
-        StringBuilder rotText = new StringBuilder();
-        for (int i = 0; i < rotList.length(); i++) {
-            JSONObject rp = rotList.optJSONObject(i);
-            if (rp == null) continue;
-            if (rotText.length() > 0) rotText.append("\n");
-            rotText.append(proxyLineText(rp, true));
-        }
-        EditText rot = labeledField(form,
-                t("Daftar giliran proxy (satu per baris)", "Proxy rotation list (one per line)"),
-                "host1:8080\nhost2:8080:user:pass", rotText.toString());
-        rot.setSingleLine(false);
-        rot.setMinLines(2);
-        form.addView(Ui.muted(this, t("Kata sandi di daftar ditampilkan tersamar (••••). Tes manual tidak menggilir; giliran terjadi saat tes berkala gagal dan gilir otomatis menyala, atau lewat tombol gilir di bawah.",
-                "Passwords in the list are shown masked (••••). A manual test does not rotate; rotation happens when a periodic test fails with auto-rotate on, or via the rotate button below."), 12));
-        Switch autoRot = addSwitchRow(form,
-                t("Gilir otomatis bila tes berkala gagal", "Auto-rotate when a periodic test fails"),
-                "1".equals(Store.setting(this, "proxy_autorotate_" + key, "1")), null);
-        Button rotateNow = Ui.button(this, t("Gilir ke proxy berikutnya", "Rotate to next proxy"), false);
-        rotateNow.setOnClickListener(v -> {
-            JSONArray list = parseProxyList(rot.getText().toString(),
-                    type.getText().toString().trim().toLowerCase(Locale.US), rotList);
-            if (list.length() < 2) {
-                error.setText(t("Isi minimal 2 baris daftar giliran yang valid dulu.",
-                        "Add at least 2 valid rotation lines first."));
-                return;
-            }
-            error.setText("");
-            int idx = Features.rotateProxyIndex(Store.proxyIndex(this, key), list.length());
-            Store.setProxyIndex(this, key, idx);
-            Store.saveProxyList(this, key, list);
-            JSONObject next = list.optJSONObject(idx);
-            if (next != null) {
-                host.setText(maskHost(next.optString("host", "")));
-                port.setText(String.valueOf(next.optInt("port", 0)));
-                user.setText(next.optString("user", ""));
-                pass.setText(next.optString("pass", ""));
-                enabled.setChecked(true);
-                testedSignature[0] = "";
-                testResult.setTextColor(Ui.muted(this));
-                testResult.setText(t("Proxy berikutnya terisi (#", "Next proxy filled in (#") + (idx + 1)
-                        + " · " + maskHost(next.optString("host", ""))
-                        + t("). Ketuk Simpan agar berlaku.", "). Tap Save to apply."));
-            }
-        });
-        form.addView(rotateNow);
-        form.addView(error);
-        android.app.AlertDialog dlg = Ui.dialog(this).setTitle("Proxy — " + title)
-                .setView(scrollForm(form))
-                .setPositiveButton(t("Simpan", "Save"), null)
-                .setNegativeButton(t("Batal", "Cancel"), null).create();
-        dlg.setOnShowListener(d -> dlg.getButton(android.app.AlertDialog.BUTTON_POSITIVE)
-                .setOnClickListener(x -> {
-                    if (!enabled.isChecked()) {
-                        saveProxyFromDialog(key, type, host, port, user, pass, false,
-                                failClosed.isChecked(), rot, rotList, autoRot.isChecked());
-                        dlg.dismiss();
-                        return;
-                    }
-                    JSONObject candidate = readProxyCandidate(type, host, port, user, pass, error);
-                    if (candidate == null) return;
-                    JSONArray list = parseProxyList(rot.getText().toString(),
-                            candidate.optString("type", "http"), rotList);
-                    int invalid = countInvalidProxyLines(rot.getText().toString());
-                    if (invalid > 0) {
-                        error.setText(t("Ada ", "There are ") + invalid
-                                + t(" baris daftar giliran tidak valid; perbaiki atau hapus baris itu.",
-                                        " invalid rotation line(s); fix or remove them."));
-                        return;
-                    }
-                    // Calon yang belum teruji dites dulu; gagal = tidak disimpan
-                    // kecuali pengguna mengetuk Simpan sekali lagi sesudah peringatan.
-                    if (!candidate.toString().equals(testedSignature[0])) {
-                        testResult.setText(t("Menguji calon proxy sebelum disimpan…",
-                                "Testing candidate proxy before saving…"));
-                        testProxyAsync(candidate, (ok, detail) -> {
-                            testedSignature[0] = candidate.toString();
-                            testedOk[0] = ok;
-                            if (ok) {
-                                saveProxyFromDialog(key, type, host, port, user, pass, true,
-                                        failClosed.isChecked(), rot, rotList, autoRot.isChecked());
-                                dlg.dismiss();
-                            } else {
-                                testResult.setTextColor(dangerColor());
-                                testResult.setText(t("Tes calon gagal: ", "Candidate test failed: ") + detail
-                                        + t(". Ketuk Simpan sekali lagi untuk menyimpan tetap, atau perbaiki dulu.",
-                                                ". Tap Save again to save anyway, or fix it first."));
-                            }
-                        });
-                        return;
-                    }
-                    saveProxyFromDialog(key, type, host, port, user, pass, true,
-                            failClosed.isChecked(), rot, rotList, autoRot.isChecked());
-                    dlg.dismiss();
-                }));
-        dlg.show();
-    }
-    private JSONObject readProxyCandidate(EditText type, EditText host, EditText port,
-                                          EditText user, EditText pass, TextView error) {
-        String ty = type.getText().toString().trim().toLowerCase(Locale.US);
-        if (!"http".equals(ty) && !"socks5".equals(ty)) {
-            error.setText(t("Tipe proxy harus http atau socks5.", "Proxy type must be http or socks5."));
-            return null;
-        }
-        String h = cleanProxyHost(host.getText().toString());
-        if (!validProxyHost(h)) {
-            error.setText(t("Host tidak valid. Pakai nama host, IPv4, atau IPv6 dalam kurung siku, tanpa skema/path.",
-                    "Invalid host. Use a hostname, IPv4, or bracketed IPv6, without scheme/path."));
-            return null;
-        }
-        int prt;
-        try { prt = Integer.parseInt(port.getText().toString().trim()); }
-        catch (Exception e) { prt = 0; }
-        if (prt < 1 || prt > 65535) {
-            error.setText(t("Port harus 1–65535.", "Port must be 1–65535."));
-            return null;
-        }
-        error.setText("");
-        try {
-            JSONObject o = new JSONObject();
-            o.put("enabled", true);
-            o.put("type", ty);
-            o.put("host", h);
-            o.put("port", prt);
-            o.put("user", user.getText().toString().trim());
-            o.put("pass", pass.getText().toString());
-            return o;
-        } catch (Exception e) { return null; }
-    }
-    private void saveProxyFromDialog(String key, EditText type, EditText host, EditText port,
-                                     EditText user, EditText pass, boolean enabled,
-                                     boolean failClosed, EditText rot, JSONArray originalList,
-                                     boolean autoRotate) {
-        try {
-            JSONObject o = new JSONObject();
-            String ty = type.getText().toString().trim().toLowerCase(Locale.US);
-            o.put("enabled", enabled);
-            o.put("type", "socks5".equals(ty) ? "socks5" : "http");
-            o.put("host", cleanProxyHost(host.getText().toString()));
-            int prt = 0;
-            try { prt = Integer.parseInt(port.getText().toString().trim()); } catch (Exception ignored) {}
-            o.put("port", prt);
-            o.put("user", user.getText().toString().trim());
-            o.put("pass", pass.getText().toString());
-            o.put("allowDirectFallback", failClosed);
-            o.put("failClosed", !failClosed);
-            Store.saveProxy(this, key, o);
-            Store.saveProxyList(this, key, parseProxyList(rot.getText().toString(),
-                    o.optString("type", "http"), originalList));
-            Store.setSetting(this, "proxy_autorotate_" + key, autoRotate ? "1" : "0");
-            Store.setSetting(this, "proxy_fallback_" + key, failClosed ? "1" : "0");
-            Store.setSetting(this, "proxy_failclosed_" + key, failClosed ? "0" : "1");
-            applyProxyToWarmTabs(key);
-            render();
-        } catch (Exception e) {
-            friendlyFail("Proxy gagal disimpan.", "Proxy could not be saved.");
-        }
-    }
     // ---------- VPN & IP ----------
     /** Dialog atur WebDAV: URL HTTPS + user + kata sandi (Keystore). */
     private void webdavDialog() {
@@ -4275,25 +3957,46 @@ public class MainActivity extends Activity {
      * Semua disimpan sebelum Activity slot dibuka, sehingga proxy,
      * timezone, dan cookie berlaku sejak halaman pertama.
      */
-    private void addAccountDialog() {
-        int slot = -1;
-        for (int i = 1; i <= Store.SLOT_TOTAL; i++)
-            if (!Store.slotUsed(this, i)) { slot = i; break; }
-        if (slot < 0) {
-            toast(t("Semua 20 akun sudah terpakai.", "All 20 accounts are in use."));
-            return;
+    private void accountDialog(int editSlot, boolean edit) {
+        int slot = editSlot;
+        if (!edit) {
+            slot = -1;
+            for (int i = 1; i <= Store.SLOT_TOTAL; i++)
+                if (!Store.slotUsed(this, i)) { slot = i; break; }
+            if (slot < 0) {
+                toast(t("Semua 20 akun sudah terpakai.", "All 20 accounts are in use."));
+                return;
+            }
         }
         final int target = slot;
+        JSONObject currentProxy = edit ? Store.proxyRaw(this, "slot" + target) : new JSONObject();
+        String currentProxyUrl = "";
+        if (currentProxy.optBoolean("enabled", false)
+                && !currentProxy.optString("host", "").isEmpty()) {
+            StringBuilder u = new StringBuilder(
+                    currentProxy.optString("type", "http")).append("://");
+            if (!currentProxy.optString("user", "").isEmpty()) {
+                u.append(currentProxy.optString("user", ""));
+                if (!currentProxy.optString("pass", "").isEmpty())
+                    u.append(":").append(currentProxy.optString("pass", ""));
+                u.append("@");
+            }
+            String h = currentProxy.optString("host", "");
+            u.append(h.contains(":") && !h.startsWith("[") ? "[" + h + "]" : h);
+            u.append(":").append(currentProxy.optInt("port", 0));
+            currentProxyUrl = u.toString();
+        }
         LinearLayout form = Ui.col(this);
         form.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 16), Ui.dp(this, 8));
         EditText name = labeledField(form, t("Nama tampilan (opsional)", "Display name (optional)"),
-                t("kosongkan untuk nama bawaan", "leave empty for the default name"), "");
+                t("kosongkan untuk nama bawaan", "leave empty for the default name"),
+                edit ? Store.slotName(this, target) : "");
         EditText proxyUrl = labeledField(form,
                 t("Proksi khusus akun ini (opsional)", "Proxy for this account (optional)"),
-                "http://user:pass@host:port", "");
+                "http://user:pass@host:port", currentProxyUrl);
         form.addView(Ui.muted(this, t(
-                "Kosongkan untuk mengikuti proxy global / jaringan sistem. Berlaku sejak halaman pertama akun dibuka.",
-                "Leave empty to follow the global proxy / system network. Applies from the first page."), 12));
+                "Kosongkan untuk jaringan sistem tanpa proxy. Berlaku sejak halaman pertama akun dibuka.",
+                "Leave empty for the system network without a proxy. Applies from the first page."), 12));
         TextView testResult = Ui.muted(this, "", 13);
         Button test = Ui.button(this, t("Uji dan periksa IP", "Test and check IP"), false);
         test.setOnClickListener(v -> {
@@ -4344,14 +4047,15 @@ public class MainActivity extends Activity {
                 {"Asia/Singapore", "Singapura"},
                 {"Asia/Tokyo", "Tokyo"},
                 {"UTC", "UTC"}};
-        String[] chosenTz = {""};
+        String[] chosenTz = {edit
+                ? Store.setting(this, "timezone_override_slot" + target, "") : ""};
         java.util.List<Button> tzChips = new java.util.ArrayList<>();
         LinearLayout tzRow = null;
         for (int i = 0; i < tzOptions.length; i++) {
             if (i % 3 == 0) { tzRow = Ui.row(this); form.addView(tzRow); }
             final String[] opt = tzOptions[i];
-            Button chip = markChip(Ui.chipButton(this, opt[1], opt[0].isEmpty()),
-                    opt[1], opt[0].isEmpty());
+            Button chip = markChip(Ui.chipButton(this, opt[1], opt[0].equals(chosenTz[0])),
+                    opt[1], opt[0].equals(chosenTz[0]));
             chip.setTextSize(Ui.TYPE_SMALL);
             chip.setMaxLines(2);
             chip.setOnClickListener(v -> {
@@ -4375,18 +4079,24 @@ public class MainActivity extends Activity {
         cookiePaste.setSingleLine(false);
         cookiePaste.setMinLines(3);
         form.addView(Ui.muted(this, t(
-                "Biarkan kosong untuk masuk setelah membuat akun. Tempel cookie untuk langsung masuk saat akun dibuat dan dibuka.",
-                "Leave empty to sign in after creating the account. Paste cookies to sign in as the account is created and opened."), 12));
+                edit ? "Biarkan kosong agar sesi sekarang tetap. Tempel cookie untuk mengganti sesi akun ini."
+                        : "Biarkan kosong untuk masuk setelah membuat akun. Tempel cookie untuk langsung masuk saat akun dibuat dan dibuka.",
+                edit ? "Leave empty to keep the current session. Paste cookies to replace this account's session."
+                        : "Leave empty to sign in after creating the account. Paste cookies to sign in as the account is created and opened."), 12));
         TextView error = Ui.muted(this, "", 13);
         error.setTextColor(dangerColor());
         form.addView(error);
-        android.app.AlertDialog dlg = Ui.dialog(this)
-                .setTitle(t("Tambah akun Muse", "Add Muse account"))
+        android.app.AlertDialog.Builder builder = Ui.dialog(this)
+                .setTitle(edit ? t("Edit akun Muse", "Edit Muse account")
+                        : t("Tambah akun Muse", "Add Muse account"))
                 .setView(scrollForm(form))
-                .setPositiveButton(t("Buat dan buka", "Create and open"), null)
-                .setNegativeButton(t("Batal", "Cancel"), null).create();
-        dlg.setOnShowListener(d -> dlg.getButton(android.app.AlertDialog.BUTTON_POSITIVE)
-                .setOnClickListener(x -> {
+                .setPositiveButton(edit ? t("Simpan dan buka", "Save and open")
+                        : t("Buat dan buka", "Create and open"), null)
+                .setNegativeButton(t("Batal", "Cancel"), null);
+        if (edit) builder.setNeutralButton(t("Simpan", "Save"), null);
+        android.app.AlertDialog dlg = builder.create();
+        dlg.setOnShowListener(d -> {
+            android.view.View.OnClickListener saveAction = x -> {
                     String proxyText = proxyUrl.getText().toString().trim();
                     String[] parsed = proxyText.isEmpty()
                             ? null : Features.parseProxyUrl(proxyText);
@@ -4404,7 +4114,15 @@ public class MainActivity extends Activity {
                     }
                     // Simpan semua sebelum Activity slot dibuka.
                     String displayName = name.getText().toString().trim();
-                    if (!displayName.isEmpty()) Store.setSlotName(this, target, displayName);
+                    if (!displayName.isEmpty() || edit)
+                        Store.setSlotName(this, target, displayName);
+                    if (parsed == null && edit) {
+                        try {
+                            JSONObject off = new JSONObject();
+                            off.put("enabled", false);
+                            Store.saveProxy(this, "slot" + target, off);
+                        } catch (Exception ignored) {}
+                    }
                     if (parsed != null) {
                         try {
                             JSONObject o = new JSONObject();
@@ -4429,8 +4147,18 @@ public class MainActivity extends Activity {
                         } catch (Exception ignored) {}
                     }
                     dlg.dismiss();
-                    openSlot(target);
-                }));
+                    boolean openAfter = !edit
+                            || x == dlg.getButton(android.app.AlertDialog.BUTTON_POSITIVE);
+                    if (edit) applyProxyToWarmTabs("slot" + target);
+                    render();
+                    if (openAfter) openSlot(target);
+                    else toast(t("Akun tersimpan.", "Account saved."));
+            };
+            dlg.getButton(android.app.AlertDialog.BUTTON_POSITIVE)
+                    .setOnClickListener(saveAction);
+            if (edit) dlg.getButton(android.app.AlertDialog.BUTTON_NEUTRAL)
+                    .setOnClickListener(saveAction);
+        });
         dlg.show();
     }
 
@@ -4682,37 +4410,6 @@ public class MainActivity extends Activity {
                 }).setNegativeButton(t("Batal", "Cancel"), null).show();
     }
 
-    /** Parse daftar giliran; kata sandi tersamar (••••) dipulihkan dari daftar asli. */
-    private JSONArray parseProxyList(String text, String type, JSONArray original) {
-        JSONArray list = new JSONArray();
-        if (text == null) return list;
-        for (String line : text.split("\n")) {
-            if (line.trim().isEmpty()) continue;
-            JSONObject o = parseProxyLine(line, type);
-            if (o == null) continue;
-            if ("••••".equals(o.optString("pass", "")) && original != null) {
-                for (int i = 0; i < original.length(); i++) {
-                    JSONObject orig = original.optJSONObject(i);
-                    if (orig != null
-                            && orig.optString("host", "").equals(o.optString("host", ""))
-                            && orig.optInt("port", 0) == o.optInt("port", 0)
-                            && orig.optString("user", "").equals(o.optString("user", ""))) {
-                        try { o.put("pass", orig.optString("pass", "")); } catch (Exception ignored) {}
-                        break;
-                    }
-                }
-            }
-            list.put(o);
-        }
-        return list;
-    }
-    private int countInvalidProxyLines(String text) {
-        if (text == null) return 0;
-        int invalid = 0;
-        for (String line : text.split("\n"))
-            if (!line.trim().isEmpty() && parseProxyLine(line, "http") == null) invalid++;
-        return invalid;
-    }
     /** Tes satu proxy di thread latar; callback(ok, ipAtauPesan) di thread UI.
      *  Tes diserialkan: Authenticator global tidak tertukar antar-tes paralel. */
     /**
