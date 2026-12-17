@@ -216,6 +216,18 @@ public final class Features {
         return -1;
     }
 
+    /**
+     * Batas tab hangat menurut kelas perangkat: RAM total kecil (<3 GB)
+     * atau perangkat low-RAM -> 2; normal -> hardCap. manualCap adalah
+     * batas dari pengaturan manual pengguna (mis. mode hemat RAM);
+     * yang lebih kecil yang menang. Murni, teruji harness.
+     */
+    public static int warmCapForRam(long totalMemBytes, boolean lowRam, int manualCap) {
+        int deviceCap = (lowRam || (totalMemBytes > 0 && totalMemBytes < 3L * 1024 * 1024 * 1024))
+                ? 2 : Integer.MAX_VALUE;
+        int cap = Math.min(deviceCap, manualCap);
+        return Math.max(1, cap);
+    }
     /** Batas tab hangat adaptif dari RAM bebas (byte). */
     public static int adaptiveWarmCap(long availBytes, int hardCap) {
         long mb = availBytes / (1024 * 1024);
@@ -1817,5 +1829,30 @@ public final class Features {
             sb.append(e.getKey()).append("=").append(e.getValue());
         }
         return sb.toString();
+    }
+
+    /**
+     * Kebalikan parseCookiesTxt: header cookie "a=1; b=2" -> berkas
+     * cookies.txt format Netscape untuk .domain (tab-separated, Secure,
+     * expiry jauh). Nama ganda: nilai terakhir menang. Murni, teruji harness.
+     */
+    public static String toCookiesTxt(String cookieHeader, String domain) {
+        StringBuilder out = new StringBuilder("# Netscape HTTP Cookie File\n");
+        if (cookieHeader == null || domain == null || domain.isEmpty()) return out.toString();
+        java.util.LinkedHashMap<String, String> map = new java.util.LinkedHashMap<>();
+        for (String pair : cookieHeader.split(";")) {
+            String p = pair.trim();
+            int eq = p.indexOf('=');
+            if (eq <= 0) continue;
+            String name = p.substring(0, eq).trim();
+            String value = p.substring(eq + 1).trim();
+            if (!name.isEmpty()) map.put(name, value);
+        }
+        for (java.util.Map.Entry<String, String> e : map.entrySet()) {
+            out.append('.').append(domain).append("\tTRUE\t/\tTRUE\t")
+               .append(9999999999L).append('\t')
+               .append(e.getKey()).append('\t').append(e.getValue()).append('\n');
+        }
+        return out.toString();
     }
 }

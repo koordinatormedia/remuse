@@ -27,6 +27,7 @@ import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
@@ -1016,6 +1017,33 @@ public abstract class BaseAccountActivity extends Activity {
         WidgetProvider.refresh(this);
     }
 
+    /** Buat ulang WebView yang proses renderernya mati; cookie sesi tetap. */
+    private void recoverWebView(WebView dead, boolean isPopup) {
+        try {
+            if (isPopup) {
+                closePopupViewsOnly();
+                toast(Store.t(this, "Halaman login tertutup karena memori penuh. Coba lagi.",
+                        "Login page closed due to low memory. Please retry."));
+                return;
+            }
+            if (dead != web) return; // sudah diganti pemulihan lain
+            ViewGroup parent = (ViewGroup) dead.getParent();
+            if (parent != null) parent.removeView(dead);
+            try { dead.stopLoading(); dead.destroy(); } catch (Exception ignored) {}
+            web = new WebView(this);
+            configureWebView(web);
+            if (stack != null) stack.addView(web, 0, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            pageReady = false;
+            homeLoaded = false;
+            toast(Store.t(this, "Halaman dimuat ulang karena memori penuh. Sesi login tetap tersimpan.",
+                    "Page reloaded due to low memory. Your login session is kept."));
+            loadHome();
+        } catch (Exception e) {
+            diag("recover-webview gagal: " + e.getMessage());
+        }
+    }
+
     private void configureWebView(WebView w) { configureWebView(w, false); }
     private void configureWebView(WebView w, boolean isPopup) {
         WebSettings s = w.getSettings();
@@ -1048,6 +1076,18 @@ public abstract class BaseAccountActivity extends Activity {
             w.removeJavascriptInterface("RemuseJob");
         }
         w.setWebViewClient(new WebViewClient() {
+            @Override public boolean onRenderProcessGone(WebView v, RenderProcessGoneDetail detail) {
+                // Proses renderer mati (biasanya kehabisan memori): tanpa ini
+                // aplikasi crash/blank. Catat, beri tahu pengguna, buat ulang.
+                boolean crashed = detail != null && detail.didCrash();
+                diag("render-process-gone popup=" + isPopup + " crash=" + crashed);
+                Store.slotEvent(BaseAccountActivity.this, slot(), "render_gone",
+                        Store.t(BaseAccountActivity.this,
+                                "proses halaman mati, WebView dibuat ulang",
+                                "page process died, WebView recreated"));
+                ui.post(() -> recoverWebView(v, isPopup));
+                return true;
+            }
             @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest req) {
                 Uri uri = req.getUrl();
                 String url = uri.toString();

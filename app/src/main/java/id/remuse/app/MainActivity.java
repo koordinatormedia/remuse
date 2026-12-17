@@ -62,6 +62,7 @@ public class MainActivity extends Activity {
     private int pendingAvatarSlot = -1;
     private String pendingSaf = ""; // export|import
     private int pendingCookiesSlot = -1; // tujuan impor cookies.txt
+    private int pendingCookiesExportSlot = -1; // sumber ekspor cookies.txt
     private TextView vpnText;
     private TextView updateText;
     private String searchQuery = "";
@@ -655,6 +656,7 @@ public class MainActivity extends Activity {
         });
         // FAB tambah akun melayang (tab Akun saja).
         fabAdd = Ui.iconButton(this, Ui.I_PLUS, t("Tambahkan akun", "Add account"), true);
+        fabAdd.setContentDescription(t("Tambahkan akun", "Add account"));
         fabAdd.setTextSize(20);
         FrameLayout.LayoutParams fabLp = new FrameLayout.LayoutParams(Ui.dp(this, 56), Ui.dp(this, 56));
         fabLp.gravity = Gravity.BOTTOM | Gravity.END;
@@ -2300,6 +2302,10 @@ public class MainActivity extends Activity {
         Ui.setIconText(impTxt, Ui.I_IMPORT, t("Impor cookies.txt ke akun…", "Import cookies.txt to account…"));
         impTxt.setOnClickListener(v -> pickCookiesTxtSlot());
         cookieCard.addView(impTxt);
+        Button expTxt = Ui.button(this, t("Ekspor cookies.txt dari akun…", "Export cookies.txt from account…"), false);
+        Ui.setIconText(expTxt, Ui.I_EXPORT, t("Ekspor cookies.txt dari akun…", "Export cookies.txt from account…"));
+        expTxt.setOnClickListener(v -> pickCookiesTxtExportSlot());
+        cookieCard.addView(expTxt);
         cookieCard.addView(Ui.muted(this, t("Ekspor berisi cookie muse.ai per akun (tanpa kata sandi proxy) dan bisa dienkripsi kata sandi. Jaga berkasnya seperti kata sandi.",
                 "Export contains per-account muse.ai cookies (no proxy passwords) and can be password-encrypted. Guard the file like a password."), 12));
         content.addView(cookieCard);
@@ -4021,6 +4027,8 @@ public class MainActivity extends Activity {
                 readImportFrom(uri);
             } else if (code == 77) { // impor cookies.txt
                 readCookiesTxtFrom(uri);
+            } else if (code == 78) { // ekspor cookies.txt
+                writeCookiesTxtTo(uri);
             } else if (code == 75) { // ekspor pengaturan JSON (tanpa sesi/kata sandi)
                 new Thread(() -> {
                     boolean ok = false;
@@ -4233,6 +4241,86 @@ public class MainActivity extends Activity {
                 toast(t("Cookie dipasang ke ", "Cookies applied to ") + Store.displayName(this, slot)
                         + t(", membuka akun untuk verifikasi login…", ", opening the account to verify login…"));
             });
+        }).start();
+    }
+
+    /** Pilih akun tertaut sumber ekspor cookies.txt. */
+    private void pickCookiesTxtExportSlot() {
+        List<Integer> used = usedSlots();
+        if (used.isEmpty()) { toast(t("Belum ada akun tertaut", "No linked accounts yet")); return; }
+        String[] items = new String[used.size()];
+        for (int i = 0; i < used.size(); i++) items[i] = Store.displayName(this, used.get(i));
+        Ui.dialog(this).setTitle(t("Ekspor cookies.txt dari akun", "Export cookies.txt from account"))
+                .setItems(items, (d, which) -> collectCookiesTxt(used.get(which)))
+                .setNegativeButton(t("Batal", "Cancel"), null).show();
+    }
+
+    private void collectCookiesTxt(int slot) {
+        pendingCookiesExportSlot = slot;
+        Store.file(this, "export_" + slot + ".json").delete(); // hanya hasil segar
+        long startedAt = System.currentTimeMillis();
+        toast(t("Mengumpulkan cookie akun…", "Collecting account cookies…"));
+        String jobId = startJob("export", "", List.of(slot));
+        if (jobId.isEmpty()) { pendingCookiesExportSlot = -1; return; }
+        ui.postDelayed(new Runnable() {
+            int ticks = 0;
+            @Override public void run() {
+                JSONObject st = Store.json(MainActivity.this, "job_status.json");
+                if ("done".equals(st.optString("state", "")) && jobId.equals(st.optString("id", ""))) {
+                    JSONObject o = Store.json(MainActivity.this, "export_" + slot + ".json");
+                    boolean hasCookie = !o.optString("cookie", "").isEmpty()
+                            || !o.optString("cookie_www", "").isEmpty();
+                    if (!hasCookie || o.optLong("at", 0) < startedAt - 1000) {
+                        pendingCookiesExportSlot = -1;
+                        toast(t("Ekspor gagal: cookie tidak terkumpul. Buka akun lalu coba lagi.",
+                                "Export failed: cookies were not collected. Open the account and retry."));
+                        return;
+                    }
+                    Intent create = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                    create.setType("text/plain");
+                    create.putExtra(Intent.EXTRA_TITLE, "cookies.txt");
+                    create.addCategory(Intent.CATEGORY_OPENABLE);
+                    startActivityForResult(create, 78);
+                    return;
+                }
+                if (++ticks < 300) ui.postDelayed(this, 2000);
+                else {
+                    pendingCookiesExportSlot = -1;
+                    toast(t("Ekspor kehabisan waktu, coba lagi.", "Export timed out, try again."));
+                }
+            }
+        }, 2000);
+    }
+
+    private void writeCookiesTxtTo(Uri uri) {
+        int slot = pendingCookiesExportSlot;
+        pendingCookiesExportSlot = -1;
+        if (slot < 1 || slot > Store.SLOT_TOTAL) {
+            toast(t("Ekspor dibatalkan karena akun sumber hilang. Ulangi ekspor dari awal.",
+                    "Export cancelled because the source account was lost. Start over."));
+            return;
+        }
+        new Thread(() -> {
+            boolean ok = false;
+            try {
+                JSONObject o = Store.json(this, "export_" + slot + ".json");
+                String header = o.optString("cookie", "");
+                String www = o.optString("cookie_www", "");
+                if (!www.isEmpty()) header = header.isEmpty() ? www : header + "; " + www;
+                String text = Features.toCookiesTxt(header, "muse.ai");
+                try (OutputStream out = getContentResolver().openOutputStream(uri)) {
+                    if (out == null) throw new Exception("openOutputStream null");
+                    out.write(text.getBytes(StandardCharsets.UTF_8));
+                }
+                ok = true;
+            } catch (Exception ignored) {}
+            Store.file(this, "export_" + slot + ".json").delete(); // jangan simpan cookie plaintext
+            final boolean fOk = ok;
+            ui.post(() -> toast(fOk
+                    ? t("cookies.txt diekspor. Jaga berkasnya seperti kata sandi.",
+                        "cookies.txt exported. Guard the file like a password.")
+                    : t("Ekspor cookies.txt gagal ditulis. Pilih lokasi lain lalu coba lagi.",
+                        "cookies.txt export could not be written. Choose another location and retry.")));
         }).start();
     }
 

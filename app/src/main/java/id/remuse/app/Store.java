@@ -878,13 +878,18 @@ public final class Store {
         try { return Integer.parseInt(setting(c, "ram_idle_min", "15")); } catch (Exception e) { return 15; }
     }
     public static int effectiveWarmCap(Context c) {
-        if (!ramSaver(c)) return WARM_CAP;
+        // Mode hemat otomatis: kelas perangkat (RAM total/low-RAM) selalu
+        // membatasi; mode hemat manual (RAM bebas) hanya bisa menurunkan lagi.
+        int manualCap = WARM_CAP;
         try {
             android.app.ActivityManager am = (android.app.ActivityManager) c.getSystemService(Context.ACTIVITY_SERVICE);
+            if (am == null) return WARM_CAP;
             android.app.ActivityManager.MemoryInfo mi = new android.app.ActivityManager.MemoryInfo();
-            if (am != null) { am.getMemoryInfo(mi); return Features.adaptiveWarmCap(mi.availMem, WARM_CAP); }
+            am.getMemoryInfo(mi);
+            if (ramSaver(c)) manualCap = Features.adaptiveWarmCap(mi.availMem, WARM_CAP);
+            return Features.warmCapForRam(mi.totalMem, am.isLowRamDevice(), manualCap);
         } catch (Exception ignored) {}
-        return WARM_CAP;
+        return manualCap;
     }
     // --- v1.4.0: pustaka prompt bersama Talk+Broadcast ---
     /** Daftar prompt {id,title,text,at}; template broadcast lama bermigrasi sekali. */
