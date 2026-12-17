@@ -52,7 +52,7 @@ jobs:
           javac -d /tmp/harness app/src/main/java/id/remuse/app/Features.java tools/FeaturesHarness.java
           java -cp /tmp/harness FeaturesHarness
       - name: Build release APK
-        run: ./gradlew :app:assembleRelease --stacktrace
+        run: chmod +x ./gradlew && ./gradlew :app:assembleRelease --stacktrace
       - name: Verifikasi APK
         run: |
           set -euo pipefail
