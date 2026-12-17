@@ -489,20 +489,47 @@ public final class Store {
     }
     public static JSONObject work(Context c, int slot) { return json(c, "work_" + slot + ".json"); }
 
-    // --- proxy: per slot + global. Password hanya di file internal aplikasi. ---
+    // --- proxy: per slot + global. Password terenkripsi Keystore (Extras),
+    //     tidak pernah ditulis plaintext ke proxy.json/proxy_list.json. ---
+    private static JSONObject proxyWithPass(Context c, String key, JSONObject p) {
+        if (p == null) return new JSONObject();
+        try {
+            JSONObject out = new JSONObject(p.toString());
+            String plain = out.optString("pass", "");
+            if (!plain.isEmpty()) {
+                // Migrasi data lama: enkripsi lalu bersihkan plaintext dari file.
+                Extras.saveSecret(c, "proxy_pass_" + key, plain);
+                JSONObject clean = new JSONObject(p.toString());
+                clean.remove("pass");
+                mutateJson(c, "proxy.json", all -> {
+                    try { all.put(key, clean); } catch (Exception ignored) {}
+                });
+            } else {
+                String dec = Extras.secret(c, "proxy_pass_" + key);
+                if (!dec.isEmpty()) out.put("pass", dec);
+            }
+            return out;
+        } catch (Exception e) { return p; }
+    }
     public static JSONObject proxy(Context c, int slot) {
         JSONObject all = json(c, "proxy.json");
         JSONObject p = all.optJSONObject("slot" + slot);
-        if (p != null && p.optBoolean("enabled", false)) return p;
+        if (p != null && p.optBoolean("enabled", false)) return proxyWithPass(c, "slot" + slot, p);
         JSONObject g = all.optJSONObject("global");
-        return g != null ? g : new JSONObject();
+        return g != null ? proxyWithPass(c, "global", g) : new JSONObject();
     }
     public static JSONObject proxyRaw(Context c, String key) {
         JSONObject p = json(c, "proxy.json").optJSONObject(key);
-        return p != null ? p : new JSONObject();
+        return p != null ? proxyWithPass(c, key, p) : new JSONObject();
     }
     public static void saveProxy(Context c, String key, JSONObject p) {
-        mutateJson(c, "proxy.json", all -> { try { all.put(key, p); } catch (Exception ignored) {} });
+        try {
+            JSONObject clean = new JSONObject(p.toString());
+            String pass = clean.optString("pass", "");
+            Extras.saveSecret(c, "proxy_pass_" + key, pass);
+            clean.remove("pass");
+            mutateJson(c, "proxy.json", all -> { try { all.put(key, clean); } catch (Exception ignored) {} });
+        } catch (Exception ignored) {}
     }
 
     // --- log unduhan (30 terakhir) ---
@@ -1046,10 +1073,37 @@ public final class Store {
     /** Daftar proxy rotasi per kunci ("slotN"/"global"): JSONArray objek proxy. */
     public static JSONArray proxyList(Context c, String key) {
         JSONArray a = json(c, "proxy_list.json").optJSONArray(key);
-        return a != null ? a : new JSONArray();
+        if (a == null) return new JSONArray();
+        try {
+            JSONArray out = new JSONArray(a.toString());
+            boolean migrated = false;
+            for (int i = 0; i < out.length(); i++) {
+                JSONObject o = out.optJSONObject(i);
+                if (o == null) continue;
+                String plain = o.optString("pass", "");
+                if (!plain.isEmpty()) {
+                    Extras.saveSecret(c, "proxy_list_pass_" + key + "_" + i, plain);
+                    migrated = true;
+                } else {
+                    String dec = Extras.secret(c, "proxy_list_pass_" + key + "_" + i);
+                    if (!dec.isEmpty()) o.put("pass", dec);
+                }
+            }
+            if (migrated) saveProxyList(c, key, out);
+            return out;
+        } catch (Exception e) { return a; }
     }
     public static void saveProxyList(Context c, String key, JSONArray list) {
-        mutateJson(c, "proxy_list.json", all -> { try { all.put(key, list); } catch (Exception ignored) {} });
+        try {
+            JSONArray clean = new JSONArray(list.toString());
+            for (int i = 0; i < clean.length(); i++) {
+                JSONObject o = clean.optJSONObject(i);
+                if (o == null) continue;
+                Extras.saveSecret(c, "proxy_list_pass_" + key + "_" + i, o.optString("pass", ""));
+                o.remove("pass");
+            }
+            mutateJson(c, "proxy_list.json", all -> { try { all.put(key, clean); } catch (Exception ignored) {} });
+        } catch (Exception ignored) {}
     }
     public static int proxyIndex(Context c, String key) {
         try { return Integer.parseInt(setting(c, "proxy_idx_" + key, "0")); } catch (Exception e) { return 0; }
