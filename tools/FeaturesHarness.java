@@ -107,6 +107,20 @@ public final class FeaturesHarness {
         eq(Features.parseCookiesTxt("", "muse.ai", 0), "", "cookies.txt kosong");
         eq(Features.parseCookiesTxt(cookiesTxt, "google.com", 1700000000L),
                 "SID=nope", "cookies.txt domain lain");
+        eq(Features.toCookiesTxt("session=abc123; auth=xyz", "muse.ai"),
+                "# Netscape HTTP Cookie File\n"
+                + ".muse.ai\tTRUE\t/\tTRUE\t9999999999\tsession\tabc123\n"
+                + ".muse.ai\tTRUE\t/\tTRUE\t9999999999\tauth\txyz\n",
+                "toCookiesTxt dasar");
+        eq(Features.parseCookiesTxt(Features.toCookiesTxt("a=1; b=2", "muse.ai"),
+                "muse.ai", 1700000000L), "a=1; b=2", "cookies.txt bolak-balik");
+        eq(Features.toCookiesTxt("", "muse.ai"), "# Netscape HTTP Cookie File\n",
+                "toCookiesTxt kosong");
+        eq(Features.warmCapForRam(2L * 1024 * 1024 * 1024, false, 5), 2, "warmCap RAM 2GB");
+        eq(Features.warmCapForRam(8L * 1024 * 1024 * 1024, true, 5), 2, "warmCap lowRam");
+        eq(Features.warmCapForRam(8L * 1024 * 1024 * 1024, false, 5), 5, "warmCap normal");
+        eq(Features.warmCapForRam(8L * 1024 * 1024 * 1024, false, 3), 3, "warmCap manual lebih kecil");
+        eq(Features.warmCapForRam(0, false, 5), 5, "warmCap RAM tak diketahui");
         // --- v1.9.0 Liquid Glass cair: matematika spring/sheen/jelly ---
         eq(Features.liquidClamp01(-1), 0.0, "clamp01 bawah");
         eq(Features.liquidClamp01(2), 1.0, "clamp01 atas");
