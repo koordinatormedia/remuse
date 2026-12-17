@@ -118,6 +118,8 @@ public abstract class BaseAccountActivity extends Activity {
     private ValueCallback<Uri[]> fileCallback;
     private PermissionRequest pendingPerm;
     private boolean pageReady = false;
+    private boolean proxyReady = false; // override proxy selesai dipasang
+    private boolean loadHomePending = false;
     private boolean hiddenJob = false;
     private boolean jobBackgrounded = false; // v1.9.9: sudah dikembalikan ke latar sekali
 
@@ -370,6 +372,9 @@ public abstract class BaseAccountActivity extends Activity {
     }
     private boolean homeLoaded = false;
     private void loadHome() {
+        // Tunggu override proxy terpasang agar muatan pertama tidak
+        // terlanjur direct sebelum proxy aktif.
+        if (!proxyReady) { loadHomePending = true; return; }
         if (homeLoaded) return;
         homeLoaded = true;
         int slot = slot();
@@ -596,15 +601,20 @@ public abstract class BaseAccountActivity extends Activity {
     }
 
     // ---------- proxy per proses ----------
+    private void markProxyReady() {
+        proxyReady = true;
+        if (loadHomePending) { loadHomePending = false; ui.post(this::loadHome); }
+    }
+
     private void applyProxy() {
         try {
             JSONObject p = Store.proxy(this, slot());
-            if (!p.optBoolean("enabled", false)) return;
+            if (!p.optBoolean("enabled", false)) { markProxyReady(); return; }
             if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
                 Store.slotEvent(this, slot(), "proxy_fail",
                         Store.t(this, "proxy aktif tetapi WebView perangkat tidak mendukung override proxy",
                                 "proxy is on but this device WebView does not support proxy override"));
-                return;
+                markProxyReady(); return;
             }
             String host = p.optString("host", "").trim();
             int port = p.optInt("port", 0);
@@ -612,7 +622,7 @@ public abstract class BaseAccountActivity extends Activity {
                 Store.slotEvent(this, slot(), "proxy_fail",
                         Store.t(this, "proxy aktif tetapi host/port belum valid",
                                 "proxy is on but host/port is not valid"));
-                return;
+                markProxyReady(); return;
             }
             String type = p.optString("type", "http");
             String ruleHost = host.contains(":") && !host.startsWith("[")
@@ -626,12 +636,13 @@ public abstract class BaseAccountActivity extends Activity {
             if (!failClosed) b.addDirect();
             ProxyConfig cfg = b.build();
             Executor direct = Runnable::run;
-            ProxyController.getInstance().setProxyOverride(cfg, direct, () -> {});
+            ProxyController.getInstance().setProxyOverride(cfg, direct, this::markProxyReady);
         } catch (Exception e) {
             // Detail tanpa host/kredensial: cukup sebab umumnya.
             Store.slotEvent(this, slot(), "proxy_fail",
                     Store.t(this, "gagal memasang proxy: ", "could not apply proxy: ")
                             + e.getClass().getSimpleName());
+            markProxyReady();
         }
     }
 
