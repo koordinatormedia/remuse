@@ -546,10 +546,11 @@ public final class Js {
         "return fetchText(location.origin+'/',{method:'POST'," +
         "headers:{'Next-Action':id,'Accept':'text/x-component'," +
         "'Content-Type':'text/plain;charset=UTF-8'}," +
-        "body:JSON.stringify([{includeAgreement:false}])},9000).then(function(r){" +
+        "body:JSON.stringify([{includeAgreement:!!window.__remuseAgree}])},9000).then(function(r){" +
         "o.httpStatus=r.status;" +
         "if(r.status<200||r.status>=300)throw new Error('http-'+r.status);" +
         "var f=parseRsc(r.text);" +
+        "if(!f.done&&!window.__remuseAgree){window.__remuseAgree=true;return postAction(id);}" +
         "if(!f.done)throw new Error('no-subscription');" +
         "o.ok=true;o.reason='';o.actionId=id;o.weeklyUsedPct=f.weekly;" +
         "o.resetsAt=f.resetsAt;o.plan=f.plan||'';" +
@@ -557,6 +558,8 @@ public final class Js {
         "if(f.total!==undefined)o.topupTotal=f.total;" +
         "return o;});}" +
         "function idNearName(js){" +
+        "var exact=js.match(/createServerReference\\s*\\)\\s*\\(\\s*[\"']([a-f0-9]{32,64})[\"'][^)]{0,200}[\"']fetchSubscriptionAction[\"']/i);" +
+        "if(exact&&validId(exact[1]))return {id:exact[1],strong:true};" +
         "var name='fetchSubscriptionAction';var idx=js.indexOf(name);" +
         "while(idx>=0){" +
         "var from=Math.max(0,idx-700);" +

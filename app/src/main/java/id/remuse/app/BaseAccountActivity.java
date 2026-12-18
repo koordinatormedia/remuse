@@ -173,6 +173,7 @@ public abstract class BaseAccountActivity extends Activity {
     // v1.1.3: fase data (Server Action RSC) sebelum cadangan klik UI.
     private int usageDataTick = 0;
     private boolean usageDataDone = false;
+    private String usageDataReason = "";
     private boolean selectorProbed = false; // v1.7.0: probe selector sekali per job usage
     private final StringBuilder probeLog = new StringBuilder();
     // v1.9.8: watchdog fase berbasis waktu + diagnostik tahap +
@@ -592,7 +593,7 @@ public abstract class BaseAccountActivity extends Activity {
         baselineReply = ""; replyCandidate = ""; replyStablePolls = 0;
         replyPhaseStart = 0; replyFirstTextAt = 0; replyStableLogged = false;
         replyRecoveryStep = 0; replyRecoveryForeground = false;
-        usageTick = 0; usageDataTick = 0; usageDataDone = false;
+        usageTick = 0; usageDataTick = 0; usageDataDone = false; usageDataReason = "";
         selectorProbed = false;
         jobAttach = attach == null ? "" : attach;
         jobWantReply = wantReply;
@@ -2510,7 +2511,7 @@ public abstract class BaseAccountActivity extends Activity {
                         diag("usage-data mulai");
                         evalJob(Js.usageData(jobToken,
                                 Store.setting(this, "usage_action_id", "")));
-                    } else if (usageDataTick > 8) {
+                    } else if (usageDataTick > 40) {
                         usageDataDone = true;
                         diag("usage-data timeout, cadangan UI");
                     } else {
@@ -2724,7 +2725,8 @@ public abstract class BaseAccountActivity extends Activity {
         if (!o.optBoolean("ok", false)) {
             if (!usageDataDone) {
                 usageDataDone = true;
-                diag("usage-data gagal " + o.optString("reason", "?")
+                usageDataReason = o.optString("reason", "?");
+                diag("usage-data gagal " + usageDataReason
                         + ", cadangan UI");
             }
             return;
@@ -2867,7 +2869,9 @@ public abstract class BaseAccountActivity extends Activity {
                                 ? Store.t(this, "seksi pemakaian terbaca tapi angka tidak terparse",
                                         "Usage section read but numbers could not be parsed")
                                 : Store.t(this, "seksi pemakaian tidak ditemukan",
-                                        "Usage section not found"));
+                                        "Usage section not found")
+                                + (usageDataReason.isEmpty() ? ""
+                                        : " (data: " + usageDataReason + ")"));
                         if (parsed != null && !parsed.optString("summary", "").isEmpty()
                                 && fail.optString("summary", "").isEmpty())
                             fail.put("summary", parsed.optString("summary", ""));
