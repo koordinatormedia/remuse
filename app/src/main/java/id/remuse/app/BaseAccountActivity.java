@@ -182,8 +182,7 @@ public abstract class BaseAccountActivity extends Activity {
     // v1.1.9 diagnostik sync kuota: ping JS + nilai balik
     // evaluateJavascript + generasi agar watchdog basi tidak
     // membunuh sync yang lebih baru.
-    private volatile long usageSyncPingAt = 0;
-    private volatile String usageSyncEvalValue = "";
+    private long usageSyncStartedAt = 0;
     private int usageSyncGen = 0;
     private Runnable usageWatchdog = null;
     private boolean usageSyncManual = false;
@@ -518,14 +517,10 @@ public abstract class BaseAccountActivity extends Activity {
         String mode = intent.getStringExtra("job_mode");
         if (mode == null) {
             hiddenJob = false;
-            // v1.1.6 Baca pemakaian manual: akun dibuka di depan;
-            // sync jalan begitu halaman muse.ai siap (onPageFinished)
-            // atau langsung bila tab hangat sudah termuat.
-            if (intent.getBooleanExtra("usage_sync_manual", false)) {
-                if (pageReady && web != null && isMuseUrl(web.getUrl()))
-                    syncUsageNow(true);
-                else pendingManualUsageSync = true;
-            }
+            // Baca pemakaian manual: sync native langsung, tidak
+            // menunggu halaman siap (cookie slot saja cukup).
+            if (intent.getBooleanExtra("usage_sync_manual", false))
+                syncUsageNow(true);
             // v1.1.3 Bagikan: antrekan teks/gambar untuk kolom chat
             // slot ini (tanpa auto-kirim); tick yang menunggu halaman
             // siap, PIN terbuka, dan job lain selesai.
@@ -1481,16 +1476,13 @@ public abstract class BaseAccountActivity extends Activity {
                 // v1.1.3 Enter = baris baru: suntik ulang tiap navigasi
                 // selesai (dokumen baru = listener lama hilang).
                 v.evaluateJavascript(Js.enterNewline(Store.enterNewline(BaseAccountActivity.this)), null);
-                // v1.1.6 observer kuota pola referensi: injeksi tiap
-                // halaman muse.ai selesai dimuat; sync awal 1,4 dtk
-                // dijadwalkan di dalam JS. Manual yang menunggu
-                // (Baca pemakaian dari Monitor) sync langsung.
+                // Observer kuota pasif: injeksi tiap halaman muse.ai
+                // selesai dimuat (tangkap sukses DOM/fetch saja).
                 selectorProbed = false;
+                v.evaluateJavascript(Js.USAGE_OBSERVER_JS, null);
                 if (pendingManualUsageSync) {
                     pendingManualUsageSync = false;
                     syncUsageNow(true);
-                } else {
-                    v.evaluateJavascript(Js.USAGE_OBSERVER_JS, null);
                 }
                 probeSelectorHealth();
                 if (sharePhase == 1) scheduleShareTick(400);
@@ -1886,32 +1878,25 @@ public abstract class BaseAccountActivity extends Activity {
             if (!bridgeOriginOk()) return;
             try {
                 JSONObject o = new JSONObject(json);
-                ui.post(() -> saveUsageParsed(o, manual, source));
+                ui.post(() -> saveUsageParsed(o, manual, source, false));
             } catch (Exception ignored) {}
         }
 
         /** v1.1.6 kegagalan sync kuota dengan alasan persis. */
+        /** v1.2.2 JS observer pasif: kegagalan JS TIDAK pernah
+         *  ditulis. Native satu-satunya penulis hasil sync; alasan
+         *  akhir selalu native-*. Metode dipertahankan agar halaman
+         *  lama yang masih memanggilnya tidak error. */
         @JavascriptInterface public void onUsageSyncFailed(String reason,
                 boolean manual) {
-            if (!bridgeOriginOk()) return;
-            ui.post(() -> saveUsageFailure(reason, manual));
+            diag("kuota-js-gagal-diabaikan");
         }
 
-        /** v1.1.9 ping awal sync: JS hidup dan bridge terlihat.
-         *  Tanpa pemeriksaan origin (ping tak membawa data; observer
-         *  hanya terpasang di hostname muse.ai) agar kegagalan
-         *  origin tidak menyamar jadi JS mati. Java menahan pause
-         *  WebView + memasang watchdog untuk sync otomatis JS yang
-         *  sebelumnya tak terlihat Java sama sekali. */
+        /** v1.2.2 ping JS diabaikan total. Dulu ping sync otomatis
+         *  JS (1,4 dtk/pasca-chat) memasang watchdog Java 30 dtk dan
+         *  menimpa hasil native dengan timeout@sync-30s
+         *  [step=watchdog-ping-ok] (bukti HP v1.2.1). */
         @JavascriptInterface public void onUsageSyncPing(String kind) {
-            ui.post(() -> {
-                usageSyncPingAt = System.currentTimeMillis();
-                usageSyncInFlight = true;
-                usageSyncManual = "manual".equals(kind) || usageSyncManual;
-                keepWebAliveForJob();
-                writeUsageSyncState("syncing", usageSyncManual, "ping");
-                armUsageWatchdog();
-            });
         }
     }
 
@@ -2768,8 +2753,9 @@ public abstract class BaseAccountActivity extends Activity {
      * Sync kuota sekarang. v1.2.0 jalur utama NATIVE di proses slot
      * ini (NativeQuota, pola Nexora/multi-akun): tidak bergantung
      * WebView/timer JS yang dibekukan Android di latar (bukti HP
-     * v1.1.9 watchdog-ping-ok). JS observer tetap cadangan, hanya
-     * bila native gagal DAN halaman akun sedang di depan.
+     * v1.1.9 watchdog-ping-ok). v1.2.2 native SATU-SATUNYA penulis
+     * hasil sync; JS observer hanya pasif (sukses DOM/fetch
+     * capture), tidak pernah menulis kegagalan/watchdog.
      * Native tidak butuh halaman siap: cookie slot diambil sesaat
      * dari CookieManager, tidak dicatat/diekspor/disimpan.
      */
@@ -2780,8 +2766,7 @@ public abstract class BaseAccountActivity extends Activity {
         }
         usageSyncInFlight = true;
         usageSyncManual = manual;
-        usageSyncPingAt = 0;
-        usageSyncEvalValue = "";
+        usageSyncStartedAt = System.currentTimeMillis();
         writeUsageSyncState("syncing", manual, "native");
         final int gen = ++usageSyncGen;
         // Cookie sesaat di thread UI; hanya hidup di variabel ini +
@@ -2810,7 +2795,7 @@ public abstract class BaseAccountActivity extends Activity {
             }
         } catch (Exception ignored) {}
         if (cookie == null || cookie.trim().isEmpty()) {
-            saveUsageFailure("no-cookie", manual);
+            saveUsageFailure("native-no-cookie", manual);
             return;
         }
         // Proxy akun fail-closed: bridge lokal yang sudah jalan
@@ -2863,15 +2848,15 @@ public abstract class BaseAccountActivity extends Activity {
                 if (gen != usageSyncGen || !usageSyncInFlight) return;
                 if (r.parsed != null) {
                     diag("kuota-native=ok");
-                    saveUsageParsed(r.parsed, manual, "data");
-                } else if (resumedUi && web != null && pageReady
-                        && isMuseUrl(web.getUrl())) {
-                    // Cadangan JS observer hanya di halaman depan,
-                    // tempat timer JS benar-benar hidup.
-                    diag("kuota-native=gagal " + r.reason + " -> js");
-                    writeUsageSyncState("syncing", manual,
-                            "native:" + r.reason);
-                    syncUsageJs(manual, gen);
+                    saveUsageParsed(r.parsed, manual, "data", true);
+                } else if (passiveUsageFresherThanSync()) {
+                    // Sukses pasif JS (DOM/fetch capture) yang datang
+                    // selagi native jalan lebih segar: jangan ditimpa
+                    // kegagalan native.
+                    diag("kuota-native=gagal " + r.reason
+                            + " pasif-lebih-segar");
+                    finishUsageSync();
+                    writeUsageSyncState("done", manual, "");
                 } else {
                     saveUsageFailure(r.reason, manual);
                 }
@@ -2881,44 +2866,27 @@ public abstract class BaseAccountActivity extends Activity {
         t.start();
     }
 
-    /** Cadangan JS observer di halaman depan (jalur v1.1.6-1.1.9). */
-    private void syncUsageJs(boolean manual, final int gen) {
-        usageSyncPingAt = 0;
-        usageSyncEvalValue = "";
-        keepWebAliveForJob();
-        web.evaluateJavascript(Js.usageSyncNow(manual), value -> {
-            if (gen != usageSyncGen) return;
-            usageSyncEvalValue = value == null ? "null" : value;
-            diag("kuota-eval=" + usageSyncEvalValue);
-            writeUsageSyncState("syncing", manual,
-                    "eval=" + usageSyncEvalValue);
-        });
-        // JS mati / bridge tak terlihat ketahuan cepat, bukan 30 dtk.
-        ui.postDelayed(() -> {
-            if (gen == usageSyncGen && usageSyncInFlight
-                    && usageSyncPingAt == 0) {
-                saveUsageFailure("js-mati/ping-gagal eval="
-                        + (usageSyncEvalValue.isEmpty()
-                                ? "tak-ada-callback" : usageSyncEvalValue)
-                        + " [step=ping]", manual);
-            }
-        }, 6_000);
-        armUsageWatchdog();
+    /** Sukses pasif JS sesudah sync native ini mulai? */
+    private boolean passiveUsageFresherThanSync() {
+        JSONObject u = Store.usage(this, slot());
+        return u.optBoolean("ok", false)
+                && u.optLong("at", 0) >= usageSyncStartedAt;
     }
 
-    /** Watchdog 30 dtk, dipasang ulang tiap ping agar sync antre
-     *  (manual sesudah otomatis) tidak dibunuh watchdog lama. */
-    private void armUsageWatchdog() { armUsageWatchdog(30_000); }
-
+    /** Watchdog native saja (35 dtk > anggaran fetch 26 dtk).
+     *  JS tidak bisa memasang/mengganti watchdog ini lagi. */
     private void armUsageWatchdog(long delayMs) {
         if (usageWatchdog != null) ui.removeCallbacks(usageWatchdog);
         final int gen = usageSyncGen;
         usageWatchdog = () -> {
             if (gen != usageSyncGen || !usageSyncInFlight) return;
-            saveUsageFailure(usageSyncPingAt == 0
-                    ? "native-timeout [step=watchdog]"
-                    : "timeout@sync-30s;dom [step=watchdog-ping-ok]",
-                    usageSyncManual);
+            if (passiveUsageFresherThanSync()) {
+                finishUsageSync();
+                writeUsageSyncState("done", usageSyncManual, "");
+            } else {
+                saveUsageFailure("native-timeout [step=watchdog]",
+                        usageSyncManual);
+            }
         };
         ui.postDelayed(usageWatchdog, delayMs);
     }
@@ -2944,8 +2912,11 @@ public abstract class BaseAccountActivity extends Activity {
 
     /** Hasil observer kuota (data RSC / pasif / DOM) -> format usage
      *  yang sama seperti sebelumnya agar kartu/Monitor tidak berubah. */
-    private void saveUsageParsed(JSONObject o, boolean manual, String source) {
-        finishUsageSync();
+    private void saveUsageParsed(JSONObject o, boolean manual,
+            String source, boolean finishSync) {
+        // Pasif JS (finishSync=false) hanya memperbarui angka; ia
+        // tidak menyelesaikan/membatalkan sync native yang berjalan.
+        if (finishSync) finishUsageSync();
         try {
             boolean hasWeekly = o.has("weeklyUsedPercent")
                     && !o.isNull("weeklyUsedPercent");
@@ -2993,7 +2964,7 @@ public abstract class BaseAccountActivity extends Activity {
             u.put("summary", sb.toString().trim());
             Store.saveUsage(this, slot(), u);
             writeUsageSyncState("done", manual, "");
-            if (manual && resumedUi) toast(Store.t(this,
+            if (finishSync && manual && resumedUi) toast(Store.t(this,
                     "Kuota terbaca", "Quota read")
                     + (u.has("weeklyUsedPct")
                         ? ": " + Store.t(this, "mingguan ", "weekly ")
@@ -3563,9 +3534,8 @@ public abstract class BaseAccountActivity extends Activity {
         // hangat; suntik ulang benderanya + segarkan strip pindah akun.
         if (web != null && pageReady && isMuseUrl(web.getUrl()))
             web.evaluateJavascript(Js.enterNewline(Store.enterNewline(this)), null);
-        // v1.1.6 tab hangat dibuka lagi: sync kuota langsung di
-        // halaman hidup (pola referensi), tanpa antrean/gerbang.
-        // Selama job kirim berjalan jangan menambah fetch.
+        // Tab hangat dibuka lagi: sync kuota native langsung,
+        // tanpa antrean/gerbang. Selama job kirim jangan menambah.
         if (jobMode.isEmpty() && pageReady && web != null
                 && isMuseUrl(web.getUrl())) {
             boolean manual = pendingManualUsageSync;

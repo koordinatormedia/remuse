@@ -414,31 +414,22 @@ public final class Js {
     }
 
     /**
-     * Observer kuota v1.1.6 — pola RH Tech muse-multi diikuti persis
-     * (rencana KUOTA-ANALISIS-MENDALAM.md): dibaca di halaman akun
-     * yang sedang hidup, bukan job antre ke slot dingin. Injeksi di
-     * onPageFinished halaman muse.ai; sync awal 1,4 dtk; tab hangat
-     * dibuka lagi sync langsung (onResume); sesudah request chat
-     * sync 2,2 dtk. Action id dari script halaman aktif
-     * (cache:'force-cache', regex 40-42 hex) lalu fallback tunggal
-     * 406cd... tidak di-cache persisten. POST pathname aktif lalu
-     * '/', body selalu [{includeAgreement:false}]. Parse RSC
-     * termasuk usageRowValueLabel/topupRowValueLabel/statusSubtitle.
-     * Tangkap pasif fetch aplikasi sendiri + MutationObserver DOM.
-     * Satu-satunya adaptasi: label DOM Bahasa Indonesia di samping
-     * Inggris (UI pengguna berbahasa Indonesia), dinyatakan di
-     * komentar extractDomUsage. Hasil lewat
-     * RemuseBridge.onUsageParsed/onUsageSyncFailed; kegagalan selalu
-     * dilaporkan dengan alasan persis (http/no-subscription/network
-     * + endpoint + dom) agar detail tidak membeku seperti job lama.
+     * Observer kuota PASIF v1.2.2. Native (NativeQuota) satu-satunya
+     * penulis hasil sync + alasan kegagalan (selalu native-*).
+     * JS di sini hanya: (1) tangkap pasif respons fetch aplikasi
+     * sendiri yang memuat subscription, (2) MutationObserver DOM
+     * label Penggunaan/Token tambahan. Sukses saja yang dilaporkan
+     * (onUsageParsed); TIDAK ada fetch kuota JS, TIDAK ada auto-sync
+     * 1,4 dtk/pasca-chat, TIDAK ada ping/kegagalan/deadline JS —
+     * itu yang dulu memasang watchdog Java dan menimpa hasil native
+     * dengan timeout@sync-30s [step=watchdog-ping-ok] (v1.2.1).
+     * Parse RSC termasuk usageRowValueLabel/topupRowValueLabel/
+     * statusSubtitle; label DOM Indonesia di samping Inggris.
      */
     public static final String USAGE_OBSERVER_JS =
         "(function() {\n" +
         "  if (!/(^|\\.)muse\\.ai$/i.test(location.hostname || '')) return;\n" +
         "\n" +
-        "  var FALLBACK_SUB_ACTION_ID = '406cd44441421b58cea8309747129141947de9f499';\n" +
-        "  function trace(step) { window.__remuseQuotaStep = step; }\n" +
-        "  function textWithTimeout(res, ms) { return Promise.race([res.text(), new Promise(function(_, rej) { setTimeout(function() { var e = new Error('timeout'); e.__remuseTimeout = true; rej(e); }, ms); })]); }\n" +
         "\n" +
         "  function parseSubscriptionObject(sub) {\n" +
         "    if (!sub || typeof sub !== 'object') return null;\n" +
@@ -610,135 +601,10 @@ public final class Js {
         "    return true;\n" +
         "  }\n" +
         "\n" +
-        "  function fetchWithTimeout(url, opts, ms) {\n" +
-        "    var ctl = null; try { ctl = new AbortController(); } catch (e) {}\n" +
-        "    var o = {}; opts = opts || {}; for (var k in opts) o[k] = opts[k];\n" +
-        "    if (ctl) o.signal = ctl.signal;\n" +
-        "    var timer = ctl ? setTimeout(function() { try { ctl.abort(); } catch (e) {} }, ms) : null;\n" +
-        "    var race = new Promise(function(_, rej) { setTimeout(function() { var e = new Error('timeout'); e.__remuseTimeout = true; rej(e); }, ms + 500); });\n" +
-        "    return Promise.race([window.__remuseRawFetch(url, o), race]).then(function(r) { if (timer) clearTimeout(timer); return r; }, function(e) { if (timer) clearTimeout(timer); if (e && (e.name === 'AbortError' || e.__remuseTimeout)) { var t = new Error('timeout'); t.__remuseTimeout = true; throw t; } throw e; });\n" +
-        "  }\n" +
-        "\n" +
-        "  async function resolveSubscriptionActionId() {\n" +
-        "    if (window.__remuseSubActionId) return window.__remuseSubActionId;\n" +
-        "    try {\n" +
-        "      var scripts = document.querySelectorAll('script[src*=\"/_next/static/\"]');\n" +
-        "      var deadline = Date.now() + 6000; trace('discovery');\n" +
-        "      for (var i = 0; i < scripts.length && i < 16; i++) {\n" +
-        "        if (Date.now() > deadline) break;\n" +
-        "        var src = scripts[i].src;\n" +
-        "        if (!src) continue;\n" +
-        "        try {\n" +
-        "          var res = await fetchWithTimeout(src, { cache: 'force-cache' }, Math.max(500, Math.min(3000, deadline - Date.now())));\n" +
-        "          var txt = await textWithTimeout(res, Math.max(500, deadline - Date.now()));\n" +
-        "          var mPre = txt.match(/\\.A\\((\\d+)\\)\\.then\\(\\(\\{preloadHatchSettingsData\\b/); if (mPre) window.__remusePreloadModId = parseInt(mPre[1], 10);\n" +
-        "          var m = txt.match(/createServerReference\\)\\(\"([0-9a-f]{32,64})\"[^)]*\"fetchSubscriptionAction\"\\)/) || txt.match(/[\"']([0-9a-f]{40,42})[\"'][^;\\n]{0,120}\"fetchSubscriptionAction\"/);\n" +
-        "          if (m && m[1]) {\n" +
-        "            window.__remuseSubActionId = m[1];\n" +
-        "            return m[1];\n" +
-        "          }\n" +
-        "        } catch (e) {}\n" +
-        "      }\n" +
-        "    } catch (e) {}\n" +
-        "    return FALLBACK_SUB_ACTION_ID;\n" +
-        "  }\n" +
-        "\n" +
-        "  async function tryRuntimeCallServer() { trace('runtime');\n" +
-        "    var tpGlobal = globalThis.TURBOPACK;\n" +
-        "    if (!tpGlobal || Array.isArray(tpGlobal) || typeof tpGlobal.push !== 'function') return null;\n" +
-        "    if (!window.__remuseTp) { tpGlobal.push(['__remuse_init__', 999999992, function(ctx) { window.__remuseTp = ctx; }]); tpGlobal.push(['__remuse_run__', { otherChunks: [], runtimeModuleIds: [999999992] }]); }\n" +
-        "    var tp = window.__remuseTp; if (!tp) return null;\n" +
-        "    if (window.__remusePreloadModId && !window.__remuseSubActionId && typeof tp.A === 'function') { try { await Promise.race([tp.A(window.__remusePreloadModId), new Promise(function(_, rej) { setTimeout(function() { rej(new Error('timeout')); }, 2000); })]); } catch (e) {} }\n" +
-        "    var fn = null; if (tp.c && typeof tp.c.values === 'function') { for (var m of tp.c.values()) { if (m && m.exports && typeof m.exports.callServer === 'function') { fn = m.exports.callServer; break; } } }\n" +
-        "    if (!fn) return null;\n" +
-        "    var aid = window.__remuseSubActionId || '40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63';\n" +
-        "    var res = await Promise.race([fn(aid, [{ includeAgreement: true }]), new Promise(function(_, rej) { setTimeout(function() { var e = new Error('timeout'); e.__remuseTimeout = true; rej(e); }, 4000); })]);\n" +
-        "    if (res && res.subscription) return parseSubscriptionObject(res.subscription);\n" +
-        "    return parseSubscriptionObject(res);\n" +
-        "  }\n" +
-        "\n" +
-        "  async function fetchQuotaDirect(isManual) {\n" +
-        "    if (window.__remuseQuotaFetching) {\n" +
-        "      // Sync manual yang datang selagi sync otomatis berjalan tidak\n" +
-        "      // boleh dilaporkan gagal: antrekan satu putaran lagi.\n" +
-        "      if (isManual) window.__remuseQuotaPendingManual = true;\n" +
-        "      return false;\n" +
-        "    }\n" +
-        "    window.__remuseQuotaFetching = true;\n" +
-        "    var lastReason = 'no-subscription';\n" +
-        "    try {\n" +
-        "      var actionId = await resolveSubscriptionActionId();\n" +
-        "      try { var rt = await tryRuntimeCallServer(); if (rt) return emitQuota(rt, isManual, 'data'); } catch (eRt) { lastReason = (eRt && eRt.__remuseTimeout ? 'timeout' : 'runtime') + '@callServer'; }\n" +
-        "      trace('post'); var retried409 = false;\n" +
-        "      var endpoints = [location.pathname || '/']; if (endpoints[0] !== '/') endpoints.push('/');\n" +
-        "      for (var ei = 0; ei < endpoints.length; ei++) {\n" +
-        "        try {\n" +
-        "          var res = await fetchWithTimeout(endpoints[ei], {\n" +
-        "            method: 'POST',\n" +
-        "            credentials: 'include',\n" +
-        "            headers: {\n" +
-        "              'Accept': 'text/x-component',\n" +
-        "              'Content-Type': 'text/plain;charset=UTF-8',\n" +
-        "              'Next-Action': actionId\n" +
-        "            },\n" +
-        "            body: JSON.stringify([{ includeAgreement: false }])\n" +
-        "          }, 5000);\n" +
-        "          if (res && res.status === 409 && !retried409) { retried409 = true; trace('post-409-retry'); res = await fetchWithTimeout(endpoints[ei], { method: 'POST', credentials: 'include', headers: { 'Accept': 'text/x-component', 'Content-Type': 'text/plain;charset=UTF-8', 'Next-Action': actionId }, body: JSON.stringify([{ includeAgreement: true }]) }, 5000); }\n" +
-        "          if (res && res.ok) {\n" +
-        "            var txt = await textWithTimeout(res, 3000);\n" +
-        "            var parsed = parseRscText(txt);\n" +
-        "            if (parsed) {\n" +
-        "              return emitQuota(parsed, isManual, 'data');\n" +
-        "            }\n" +
-        "            lastReason = 'no-subscription@' + endpoints[ei];\n" +
-        "          } else {\n" +
-        "            lastReason = 'http-' + (res ? res.status : 0) + '@' + endpoints[ei];\n" +
-        "          }\n" +
-        "        } catch (e) {\n" +
-        "          lastReason = (e && e.__remuseTimeout ? 'timeout@' : 'network@') + endpoints[ei] + ':' + String(e && e.message || e || 'error').slice(0, 80);\n" +
-        "        }\n" +
-        "      }\n" +
-        "    } catch (e) {\n" +
-        "      lastReason = 'error:' + String(e && e.message || e || 'error').slice(0, 80);\n" +
-        "    } finally {\n" +
-        "      window.__remuseQuotaFetching = false;\n" +
-        "      window.__remuseQuotaLastReason = lastReason;\n" +
-        "      if (window.__remuseQuotaPendingManual) {\n" +
-        "        window.__remuseQuotaPendingManual = false;\n" +
-        "        setTimeout(function() { window.__remuseSyncUsageNow(true); }, 300);\n" +
-        "      }\n" +
-        "    }\n" +
-        "    return false;\n" +
-        "  }\n" +
-        "\n" +
-        "  window.__remuseSyncUsageNow = async function(isManual) {\n" +
-        "    trace('start');\n" +
-        "    // v1.1.9 ping segera: Java tahu JS hidup + bridge terlihat,\n" +
-        "    // dan menahan pause WebView selama sync ini berjalan\n" +
-        "    // (sync otomatis JS sebelumnya tak terlihat Java, jadi\n" +
-        "    // onPause membekukan deadline-nya diam-diam).\n" +
-        "    try { window.RemuseBridge.onUsageSyncPing(isManual ? 'manual' : 'auto'); } catch (e) {}\n" +
-        "    var work = (async function() {\n" +
-        "      var ok = await fetchQuotaDirect(isManual);\n" +
-        "      if (!ok && window.__remuseQuotaFetching) return true;\n" +
-        "      if (!ok) { trace('dom'); ok = emitQuota(extractDomUsage(), isManual, 'ui'); }\n" +
-        "      if (!ok) {\n" +
-        "        try { window.RemuseBridge.onUsageSyncFailed((window.__remuseQuotaLastReason || 'no-subscription') + ';dom [step=' + (window.__remuseQuotaStep || '?') + ']', !!isManual); } catch (e) {}\n" +
-        "      }\n" +
-        "      return ok;\n" +
-        "    })();\n" +
-        "    // v1.1.9 deadline dibersihkan bila work selesai duluan;\n" +
-        "    // sebelumnya timer tetap menembak 18 dtk sesudah sukses\n" +
-        "    // dan menimpa hasil bagus dengan kegagalan palsu.\n" +
-        "    var settled = false;\n" +
-        "    var deadlineTimer = setTimeout(function() {\n" +
-        "      if (settled) return; settled = true;\n" +
-        "      window.__remuseQuotaFetching = false;\n" +
-        "      try { window.RemuseBridge.onUsageSyncFailed('timeout@sync-18s;dom [step=' + (window.__remuseQuotaStep || '?') + ']', !!isManual); } catch (e) {}\n" +
-        "    }, 18000);\n" +
-        "    work.then(function() { settled = true; clearTimeout(deadlineTimer); },\n" +
-        "              function() { settled = true; clearTimeout(deadlineTimer); });\n" +
-        "    return work;\n" +
+        "  // Pasif saja: baca DOM yang sudah tampil, laporkan sukses\n" +
+        "  // saja. Tanpa fetch, ping, kegagalan, atau deadline.\n" +
+        "  window.__remuseSyncUsageNow = function(isManual) {\n" +
+        "    try { emitQuota(extractDomUsage(), !!isManual, 'ui'); } catch (e) {}\n" +
         "  };\n" +
         "\n" +
 "  if (!window.__remuseRawFetch) {\n" +
@@ -754,11 +620,6 @@ public final class Js {
         "            var subParsed = parseRscText(txt);\n" +
         "            if (subParsed) {\n" +
         "              emitQuota(subParsed, false, 'data');\n" +
-        "            } else if (/\\/api\\/hatch\\/.*(chat|message|run|agent|stream)/i.test(url)) {\n" +
-        "              if (window.__remusePostChatTimer) clearTimeout(window.__remusePostChatTimer);\n" +
-        "              window.__remusePostChatTimer = setTimeout(function() {\n" +
-        "                window.__remuseSyncUsageNow(false);\n" +
-        "              }, 2200);\n" +
         "            }\n" +
         "          }).catch(function() {});\n" +
         "        }\n" +
@@ -782,31 +643,8 @@ public final class Js {
         "    }\n" +
         "  }\n" +
         "\n" +
-        "  // Auto-sync sekali sesaat sesudah halaman dimuat, tanpa membuka\n" +
-        "  // panel Umum/Penggunaan.\n" +
-        "  if (!window.__remuseInitialSyncScheduled) {\n" +
-        "    window.__remuseInitialSyncScheduled = true;\n" +
-        "    setTimeout(function() {\n" +
-        "      window.__remuseSyncUsageNow(false);\n" +
-        "    }, 1400);\n" +
-        "  }\n" +
         "})();";
 
-    /** Sync kuota sekarang di halaman hidup ini (pola scanUsageNow
-     *  referensi: reinjeksi observer dulu, lalu panggil sync-nya). */
-    public static String usageSyncNow(boolean manual) {
-        // v1.1.9 nilai balik penanda untuk ValueCallback Java:
-        // membedakan JS mati (callback tak pernah datang), fungsi
-        // sync tak terpasang (hostname bukan muse.ai / observer
-        // gagal), dan bridge tak terlihat JS.
-        return USAGE_OBSERVER_JS
-                + ";(function(){try{var fn=typeof window.__remuseSyncUsageNow;"
-                + "var br=typeof window.RemuseBridge;"
-                + "if(fn==='function')window.__remuseSyncUsageNow("
-                + (manual ? "true" : "false") + ");"
-                + "return 'fn='+fn+' bridge='+br;}"
-                + "catch(e){return 'sync-error:'+String(e&&e.message||e);}})();";
-    }
 
     // --- v1.4.0 lampiran gambar: base64 dikirim per potongan, dibangun jadi File,
     //     lalu dipasang ke input[type=file] composer lewat DataTransfer. ---
