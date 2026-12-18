@@ -711,6 +711,11 @@ public final class Js {
         "\n" +
         "  window.__remuseSyncUsageNow = async function(isManual) {\n" +
         "    trace('start');\n" +
+        "    // v1.1.9 ping segera: Java tahu JS hidup + bridge terlihat,\n" +
+        "    // dan menahan pause WebView selama sync ini berjalan\n" +
+        "    // (sync otomatis JS sebelumnya tak terlihat Java, jadi\n" +
+        "    // onPause membekukan deadline-nya diam-diam).\n" +
+        "    try { window.RemuseBridge.onUsageSyncPing(isManual ? 'manual' : 'auto'); } catch (e) {}\n" +
         "    var work = (async function() {\n" +
         "      var ok = await fetchQuotaDirect(isManual);\n" +
         "      if (!ok && window.__remuseQuotaFetching) return true;\n" +
@@ -720,12 +725,18 @@ public final class Js {
         "      }\n" +
         "      return ok;\n" +
         "    })();\n" +
-        "    var deadline = new Promise(function(resolve) { setTimeout(function() {\n" +
+        "    // v1.1.9 deadline dibersihkan bila work selesai duluan;\n" +
+        "    // sebelumnya timer tetap menembak 18 dtk sesudah sukses\n" +
+        "    // dan menimpa hasil bagus dengan kegagalan palsu.\n" +
+        "    var settled = false;\n" +
+        "    var deadlineTimer = setTimeout(function() {\n" +
+        "      if (settled) return; settled = true;\n" +
         "      window.__remuseQuotaFetching = false;\n" +
         "      try { window.RemuseBridge.onUsageSyncFailed('timeout@sync-18s;dom [step=' + (window.__remuseQuotaStep || '?') + ']', !!isManual); } catch (e) {}\n" +
-        "      resolve(false);\n" +
-        "    }, 18000); });\n" +
-        "    return Promise.race([work, deadline]);\n" +
+        "    }, 18000);\n" +
+        "    work.then(function() { settled = true; clearTimeout(deadlineTimer); },\n" +
+        "              function() { settled = true; clearTimeout(deadlineTimer); });\n" +
+        "    return work;\n" +
         "  };\n" +
         "\n" +
 "  if (!window.__remuseRawFetch) {\n" +
@@ -782,9 +793,17 @@ public final class Js {
     /** Sync kuota sekarang di halaman hidup ini (pola scanUsageNow
      *  referensi: reinjeksi observer dulu, lalu panggil sync-nya). */
     public static String usageSyncNow(boolean manual) {
+        // v1.1.9 nilai balik penanda untuk ValueCallback Java:
+        // membedakan JS mati (callback tak pernah datang), fungsi
+        // sync tak terpasang (hostname bukan muse.ai / observer
+        // gagal), dan bridge tak terlihat JS.
         return USAGE_OBSERVER_JS
-                + ";window.__remuseSyncUsageNow && window.__remuseSyncUsageNow("
-                + (manual ? "true" : "false") + ");";
+                + ";(function(){try{var fn=typeof window.__remuseSyncUsageNow;"
+                + "var br=typeof window.RemuseBridge;"
+                + "if(fn==='function')window.__remuseSyncUsageNow("
+                + (manual ? "true" : "false") + ");"
+                + "return 'fn='+fn+' bridge='+br;}"
+                + "catch(e){return 'sync-error:'+String(e&&e.message||e);}})();";
     }
 
     // --- v1.4.0 lampiran gambar: base64 dikirim per potongan, dibangun jadi File,

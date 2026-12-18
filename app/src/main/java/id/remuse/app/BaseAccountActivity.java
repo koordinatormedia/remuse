@@ -177,6 +177,14 @@ public abstract class BaseAccountActivity extends Activity {
     // depan (pola referensi: dingin dibuka dulu, bukan job latar).
     private boolean pendingManualUsageSync = false;
     private volatile boolean usageSyncInFlight = false;
+    // v1.1.9 diagnostik sync kuota: ping JS + nilai balik
+    // evaluateJavascript + generasi agar watchdog basi tidak
+    // membunuh sync yang lebih baru.
+    private volatile long usageSyncPingAt = 0;
+    private volatile String usageSyncEvalValue = "";
+    private int usageSyncGen = 0;
+    private Runnable usageWatchdog = null;
+    private boolean usageSyncManual = false;
     private boolean selectorProbed = false; // probe selector sekali per muatan halaman
     private final StringBuilder probeLog = new StringBuilder();
     // v1.9.8: watchdog fase berbasis waktu + diagnostik tahap +
@@ -1886,6 +1894,23 @@ public abstract class BaseAccountActivity extends Activity {
             if (!bridgeOriginOk()) return;
             ui.post(() -> saveUsageFailure(reason, manual));
         }
+
+        /** v1.1.9 ping awal sync: JS hidup dan bridge terlihat.
+         *  Tanpa pemeriksaan origin (ping tak membawa data; observer
+         *  hanya terpasang di hostname muse.ai) agar kegagalan
+         *  origin tidak menyamar jadi JS mati. Java menahan pause
+         *  WebView + memasang watchdog untuk sync otomatis JS yang
+         *  sebelumnya tak terlihat Java sama sekali. */
+        @JavascriptInterface public void onUsageSyncPing(String kind) {
+            ui.post(() -> {
+                usageSyncPingAt = System.currentTimeMillis();
+                usageSyncInFlight = true;
+                usageSyncManual = "manual".equals(kind) || usageSyncManual;
+                keepWebAliveForJob();
+                writeUsageSyncState("syncing", usageSyncManual, "ping");
+                armUsageWatchdog();
+            });
+        }
     }
 
     private void postNewMessageNotification(String conv) {
@@ -2741,20 +2766,74 @@ public abstract class BaseAccountActivity extends Activity {
             return;
         }
         usageSyncInFlight = true;
+        usageSyncManual = manual;
+        usageSyncPingAt = 0;
+        usageSyncEvalValue = "";
         writeUsageSyncState("syncing", manual, "");
-        web.evaluateJavascript(Js.usageSyncNow(manual), null);
+        // v1.1.9 akar watchdog v1.1.8: sinyal slot hangat datang
+        // selagi aktivitas di latar dan WebView sudah di-onPause
+        // (onPause sebelum sync mulai), jadi evaluateJavascript +
+        // timer JS membeku dan deadline 18 dtk pun tak pernah
+        // menembak. Bangunkan WebView dulu; pause dipulihkan
+        // sesudah hasil tersimpan bila masih di latar.
+        keepWebAliveForJob();
+        final int gen = ++usageSyncGen;
+        web.evaluateJavascript(Js.usageSyncNow(manual), value -> {
+            if (gen != usageSyncGen) return;
+            usageSyncEvalValue = value == null ? "null" : value;
+            diag("kuota-eval=" + usageSyncEvalValue);
+            writeUsageSyncState("syncing", manual,
+                    "eval=" + usageSyncEvalValue);
+        });
+        // JS mati / bridge tak terlihat ketahuan cepat, bukan 30 dtk.
         ui.postDelayed(() -> {
-            if (usageSyncInFlight) {
-                usageSyncInFlight = false;
-                saveUsageFailure("timeout@sync-30s;dom [step=watchdog]", manual);
+            if (gen == usageSyncGen && usageSyncInFlight
+                    && usageSyncPingAt == 0) {
+                saveUsageFailure("js-mati/ping-gagal eval="
+                        + (usageSyncEvalValue.isEmpty()
+                                ? "tak-ada-callback" : usageSyncEvalValue)
+                        + " [step=ping]", manual);
             }
-        }, 30_000);
+        }, 6_000);
+        armUsageWatchdog();
+    }
+
+    /** Watchdog 30 dtk, dipasang ulang tiap ping agar sync antre
+     *  (manual sesudah otomatis) tidak dibunuh watchdog lama. */
+    private void armUsageWatchdog() {
+        if (usageWatchdog != null) ui.removeCallbacks(usageWatchdog);
+        final int gen = usageSyncGen;
+        usageWatchdog = () -> {
+            if (gen != usageSyncGen || !usageSyncInFlight) return;
+            saveUsageFailure(usageSyncPingAt == 0
+                    ? "js-mati/ping-gagal eval="
+                            + (usageSyncEvalValue.isEmpty()
+                                    ? "tak-ada-callback" : usageSyncEvalValue)
+                            + " [step=watchdog]"
+                    : "timeout@sync-30s;dom [step=watchdog-ping-ok]",
+                    usageSyncManual);
+        };
+        ui.postDelayed(usageWatchdog, 30_000);
+    }
+
+    /** Sync selesai: lepas watchdog; pulihkan pause bila di latar
+     *  dan tak ada job (kebalikan keepWebAliveForJob di atas). */
+    private void finishUsageSync() {
+        usageSyncInFlight = false;
+        usageSyncManual = false;
+        if (usageWatchdog != null) {
+            ui.removeCallbacks(usageWatchdog);
+            usageWatchdog = null;
+        }
+        if (!resumedUi && jobMode.isEmpty() && web != null) {
+            try { web.onPause(); } catch (Exception ignored) {}
+        }
     }
 
     /** Hasil observer kuota (data RSC / pasif / DOM) -> format usage
      *  yang sama seperti sebelumnya agar kartu/Monitor tidak berubah. */
     private void saveUsageParsed(JSONObject o, boolean manual, String source) {
-        usageSyncInFlight = false;
+        finishUsageSync();
         try {
             boolean hasWeekly = o.has("weeklyUsedPercent")
                     && !o.isNull("weeklyUsedPercent");
@@ -2815,7 +2894,7 @@ public abstract class BaseAccountActivity extends Activity {
      *  ok=false, detail berisi alasan persis + lastAttemptAt segar.
      *  (Job lama mati sebelum menulis, detail membeku berhari-hari.) */
     private void saveUsageFailure(String reason, boolean manual) {
-        usageSyncInFlight = false;
+        finishUsageSync();
         try {
             String clean = reason == null || reason.trim().isEmpty()
                     ? "no-subscription;dom" : reason.trim();
