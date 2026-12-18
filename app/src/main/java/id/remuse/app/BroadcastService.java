@@ -415,6 +415,7 @@ public class BroadcastService extends Service {
                                 && r.optBoolean("ok", false)
                                 && !r.optString("reply", "").isEmpty()) {
                             Bridge.Result br = Bridge.postAs(this,
+                                    job.optString("bridgeRoom", Bridge.DEFAULT_ROOM),
                                     Store.displayName(this, slot),
                                     r.optString("reply"),
                                     job.optLong("bridgeReplyTo", 0));

@@ -25,19 +25,32 @@ import java.util.Locale;
 import java.util.TimeZone;
 
 /**
- * v1.12.0 ruangan Muse Talk Bridge (Supabase pengguna sendiri):
- * baca/kirim teks, anggota online/terakhir terlihat, reaksi emoji,
- * balas kutipan, sebutan @anggota, cari pesan, penanda pesan baru,
+ * Ruangan Muse Talk Bridge (Supabase pengguna sendiri): baca/kirim
+ * teks, anggota online/terakhir terlihat, reaksi emoji, balas
+ * kutipan, sebutan @anggota, cari pesan, penanda pesan baru,
  * refresh berkala hemat fingerprint. Akun Remuse dapat membalas di
  * ruangan ini lewat job Talk (mode Andal/Latar dihormati, balasan
- * diposting kembali ke Bridge). Batas: satu ruangan, teks saja.
+ * diposting kembali ke Bridge).
+ *
+ * Paket v1.1.3 item 17+18: bila server sudah menjalankan
+ * supabase-talk-bridge.sql (tabel mt_*), ruangan jadi multi-ruang
+ * dinamis + delta sync: buat/gabung ruangan, undangan, pin, tugas
+ * sederhana, tombstone hapus, kick, nama dilindungi. Bila belum,
+ * UI jujur menampilkan mode dokumen lama (satu ruangan, persis
+ * seperti sebelumnya) + langkah migrasi SQL. Batas: teks saja
+ * (lampiran belum bisa diunggah), polling berkala.
  */
 public class BridgeActivity extends Activity {
     private final Handler ui = new Handler(Looper.getMainLooper());
     private LinearLayout messages;
     private ScrollView scroll;
     private TextView status;
+    private TextView noticeLine;
+    private LinearLayout roomRow;
     private TextView membersLine;
+    private String currentRoom = Bridge.DEFAULT_ROOM;
+    private int bridgeMode = Bridge.MODE_DOC;
+    private JSONArray bridgeRooms;
     private TextView quoteBar;
     private EditText input;
     private EditText searchInput;
@@ -67,9 +80,12 @@ public class BridgeActivity extends Activity {
                         && getIntent().getBooleanExtra("from_app", false),
                 this::recreate, this::finish)) return;
         pinPending = false;
+        String savedRoom = Store.setting(this, "bridge_room", Bridge.DEFAULT_ROOM);
+        if (Bridge.slugOk(savedRoom)) currentRoom = savedRoom;
         try {
-            lastReadIdAtOpen = Long.parseLong(
-                    Store.setting(this, "bridge_last_read_id", "0"));
+            lastReadIdAtOpen = Long.parseLong(Store.setting(this,
+                    "bridge_last_read_" + currentRoom,
+                    Store.setting(this, "bridge_last_read_id", "0")));
         } catch (Exception ignored) {}
         LinearLayout root = Ui.col(this);
         Ui.applyWallpaper(this, root);
@@ -94,6 +110,44 @@ public class BridgeActivity extends Activity {
         refresh.setOnClickListener(v -> load(true));
         header.addView(refresh);
         inner.addView(header);
+        // Chip ruangan + aksi ruangan (item 17). Di mode dokumen lama
+        // chip hanya ruangan umum dan aksi menolak dengan jujur.
+        HorizontalScrollView roomScroll = new HorizontalScrollView(this);
+        roomScroll.setHorizontalScrollBarEnabled(false);
+        roomScroll.setPadding(Ui.dp(this, 16), Ui.dp(this, 4), Ui.dp(this, 16), 0);
+        roomRow = Ui.row(this);
+        roomScroll.addView(roomRow);
+        inner.addView(roomScroll);
+        LinearLayout roomActions = Ui.row(this);
+        roomActions.setPadding(Ui.dp(this, 16), Ui.dp(this, 2), Ui.dp(this, 16), 0);
+        Button createRoom = Ui.chipButton(this, t("+ Ruangan", "+ Room"), false);
+        createRoom.setContentDescription(t("Buat ruangan Bridge baru", "Create a new Bridge room"));
+        createRoom.setOnClickListener(v -> createRoomDialog());
+        roomActions.addView(createRoom);
+        Button joinRoom = Ui.chipButton(this, t("Gabung", "Join"), false);
+        joinRoom.setContentDescription(t("Gabung ruangan Bridge dengan kode undangan",
+                "Join a Bridge room with an invite code"));
+        joinRoom.setOnClickListener(v -> joinRoomDialog());
+        roomActions.addView(joinRoom);
+        Button invite = Ui.chipButton(this, t("Undangan", "Invite"), false);
+        invite.setContentDescription(t("Salin undangan ruangan ini", "Copy this room's invite"));
+        invite.setOnClickListener(v -> inviteDialog());
+        roomActions.addView(invite);
+        Button membersBtn = Ui.chipButton(this, t("Anggota", "Members"), false);
+        membersBtn.setContentDescription(t("Kelola anggota ruangan ini",
+                "Manage this room's members"));
+        membersBtn.setOnClickListener(v -> membersDialog());
+        roomActions.addView(membersBtn);
+        Button pinnedBtn = Ui.chipButton(this, t("Pin", "Pinned"), false);
+        pinnedBtn.setContentDescription(t("Lihat pesan terpin dan tugas",
+                "View pinned messages and tasks"));
+        pinnedBtn.setOnClickListener(v -> pinnedDialog());
+        roomActions.addView(pinnedBtn);
+        inner.addView(roomActions);
+        noticeLine = Ui.muted(this, "", 12);
+        noticeLine.setPadding(Ui.dp(this, 16), Ui.dp(this, 2), Ui.dp(this, 16), 0);
+        noticeLine.setVisibility(View.GONE);
+        inner.addView(noticeLine);
         membersLine = Ui.muted(this, "", 12);
         membersLine.setPadding(Ui.dp(this, 16), Ui.dp(this, 2), Ui.dp(this, 16), 0);
         inner.addView(membersLine);
@@ -166,8 +220,8 @@ public class BridgeActivity extends Activity {
         setContentView(root);
         Ui.applyFonts(root);
         if (!Bridge.configured(this)) {
-            status.setText(t("Bridge belum diatur. Buka Pengaturan > Muse Talk Bridge untuk mengisi URL Supabase dan kunci anon Anda sendiri. Satu ruangan, teks saja, tanpa gambar/berkas.",
-                    "Bridge is not configured yet. Open Settings > Muse Talk Bridge to enter your own Supabase URL and anon key. One room, text only, no images/files."));
+            status.setText(t("Bridge belum diatur. Buka Pengaturan > Muse Talk Bridge untuk mengisi URL Supabase dan kunci anon Anda sendiri. Teks saja, tanpa gambar/berkas. Multi-ruang aktif sesudah supabase-talk-bridge.sql dijalankan di Supabase Anda.",
+                    "Bridge is not configured yet. Open Settings > Muse Talk Bridge to enter your own Supabase URL and anon key. Text only, no images/files. Multi-room activates after supabase-talk-bridge.sql is run in your Supabase."));
             render();
         } else {
             load(true);
@@ -190,27 +244,75 @@ public class BridgeActivity extends Activity {
         if (busy) return;
         busy = true;
         if (announce) status.setText(t("Memuat ruangan Bridge…", "Loading Bridge room…"));
+        String room = currentRoom;
         new Thread(() -> {
-            Bridge.Result r = Bridge.fetch(this);
+            // Muat ulang manual juga mendeteksi ulang mode, agar
+            // sesudah SQL migrasi dijalankan mode langsung naik.
+            Bridge.Result r = Bridge.loadRoom(this, room, announce);
             ui.post(() -> {
                 busy = false;
-                if (!r.error.isEmpty()) { status.setText(r.error); return; }
-                if (r.doc == null) {
-                    status.setText(t("Dokumen ruangan belum ada di server. Ketuk muat ulang untuk membuatnya sebagai pemilik ruangan.",
-                            "The room document does not exist on the server yet. Tap reload to create it as room owner."));
-                    // Buat dokumen + daftarkan diri (seperti web Bridge).
-                    new Thread(() -> {
-                        Bridge.Result w = Bridge.write(this, null, null, null);
-                        ui.post(() -> {
-                            if (!w.error.isEmpty()) status.setText(w.error);
-                            else { doc = w.doc; status.setText(""); render(); }
-                        });
-                    }).start();
-                    return;
-                }
-                doc = r.doc;
-                if (!r.unchanged) render();
-                if (announce) status.setText("");
+                applyResult(r, announce);
+            });
+        }).start();
+    }
+
+    private void applyResult(Bridge.Result r, boolean announce) {
+        if (!r.error.isEmpty()) { status.setText(r.error); return; }
+        bridgeMode = r.mode;
+        bridgeRooms = r.rooms;
+        if (r.room != null && Bridge.slugOk(r.room)
+                && !r.room.equals(currentRoom)) {
+            currentRoom = r.room;
+            Store.setSetting(this, "bridge_room", currentRoom);
+            clearQuote();
+            try {
+                lastReadIdAtOpen = Long.parseLong(Store.setting(this,
+                        "bridge_last_read_" + currentRoom, "0"));
+            } catch (Exception ignored) { lastReadIdAtOpen = 0; }
+        }
+        if (noticeLine != null) {
+            noticeLine.setText(r.notice == null ? "" : r.notice);
+            noticeLine.setVisibility(r.notice == null || r.notice.isEmpty()
+                    ? View.GONE : View.VISIBLE);
+        }
+        if (r.doc == null) {
+            // Hanya mode dokumen lama: dokumen belum dibuat di server.
+            status.setText(t("Dokumen ruangan belum ada di server. Ketuk muat ulang untuk membuatnya sebagai pemilik ruangan.",
+                    "The room document does not exist on the server yet. Tap reload to create it as room owner."));
+            new Thread(() -> {
+                Bridge.Result w = Bridge.write(this, null, null, null);
+                ui.post(() -> {
+                    if (!w.error.isEmpty()) status.setText(w.error);
+                    else { doc = w.doc; status.setText(""); render(); }
+                });
+            }).start();
+            return;
+        }
+        boolean firstDoc = doc == null;
+        doc = r.doc;
+        // Polling tanpa perubahan tidak menggambar ulang daftar pesan
+        // (agar posisi baca tidak terlempar ke bawah tiap 8 detik);
+        // chip ruangan tetap diperbarui.
+        if (announce || firstDoc || !r.unchanged) render();
+        else renderRoomChips();
+        if (announce) status.setText("");
+    }
+
+    /** Jalankan operasi Bridge di latar, tampilkan hasilnya. */
+    private interface BridgeOp { Bridge.Result run(); }
+    private void runOp(String busyText, BridgeOp op) {
+        if (busy) return;
+        if (!Bridge.configured(this)) {
+            toast(t("Atur Bridge dulu di Pengaturan", "Set up Bridge in Settings first"));
+            return;
+        }
+        busy = true;
+        if (busyText != null) status.setText(busyText);
+        new Thread(() -> {
+            Bridge.Result r = op.run();
+            ui.post(() -> {
+                busy = false;
+                applyResult(r, true);
             });
         }).start();
     }
@@ -225,16 +327,15 @@ public class BridgeActivity extends Activity {
         busy = true;
         status.setText(t("Mengirim ke ruangan Bridge…", "Sending to the Bridge room…"));
         long replyTo = replyToId;
+        String room = currentRoom;
         new Thread(() -> {
-            Bridge.Result r = Bridge.send(this, text, replyTo);
+            Bridge.Result r = Bridge.send(this, room, text, replyTo);
             ui.post(() -> {
                 busy = false;
                 if (!r.error.isEmpty()) { status.setText(r.error); return; }
-                doc = r.doc;
                 input.setText("");
                 clearQuote();
-                status.setText("");
-                render();
+                applyResult(r, true);
             });
         }).start();
     }
@@ -282,6 +383,7 @@ public class BridgeActivity extends Activity {
         if (messages == null) return;
         messages.removeAllViews();
         if (doc == null) {
+            renderRoomChips();
             messages.addView(Ui.emptyState(this, Ui.I_COMMENTS,
                     t("Ruangan Bridge belum termuat", "Bridge room not loaded yet"),
                     Bridge.configured(this)
@@ -290,6 +392,7 @@ public class BridgeActivity extends Activity {
                     null, null));
             return;
         }
+        renderRoomChips();
         // Anggota + chip sebutan.
         JSONArray members = doc.optJSONArray("members");
         StringBuilder mb = new StringBuilder();
@@ -299,14 +402,19 @@ public class BridgeActivity extends Activity {
             JSONObject m = members.optJSONObject(i);
             if (m == null || m.optString("name", "").isEmpty()) continue;
             String name = m.optString("name");
-            memberNames.add(name);
+            if (!m.optBoolean("kicked", false)) memberNames.add(name);
             long seen = isoMillis(m.optString("lastSeen", ""));
             boolean online = seen > 0 && now - seen < 90_000;
             if (mb.length() > 0) mb.append(" · ");
-            mb.append(name).append(online
-                    ? t(" (online)", " (online)")
-                    : seen > 0 ? t(" (terakhir ", " (last seen ") + timeLabel(m.optString("lastSeen")) + ")"
-                    : "");
+            mb.append(name);
+            if (m.optBoolean("protected", false)) mb.append(" 🛡");
+            if (m.optBoolean("kicked", false))
+                mb.append(t(" (dikeluarkan)", " (removed)"));
+            else
+                mb.append(online
+                        ? t(" (online)", " (online)")
+                        : seen > 0 ? t(" (terakhir ", " (last seen ") + timeLabel(m.optString("lastSeen")) + ")"
+                        : "");
         }
         membersLine.setText(t("Anggota: ", "Members: ") + mb);
         View mentionScroll = findMentionScroll();
@@ -329,7 +437,21 @@ public class BridgeActivity extends Activity {
         }
         String query = searchInput == null ? ""
                 : searchInput.getText().toString().trim().toLowerCase(Locale.US);
-        List<JSONObject> visible = Bridge.visibleMessages(doc);
+        List<JSONObject> visible = Bridge.visibleMessages(doc, currentRoom);
+        if (bridgeMode == Bridge.MODE_MT && query.isEmpty() && !visible.isEmpty()) {
+            Button older = Ui.chipButton(this,
+                    t("Muat pesan lebih lama", "Load older messages"), false);
+            older.setContentDescription(t("Muat 200 pesan lebih lama dari server",
+                    "Load 200 older messages from the server"));
+            String room = currentRoom;
+            older.setOnClickListener(v -> runOp(
+                    t("Memuat pesan lama…", "Loading older messages…"),
+                    () -> Bridge.loadOlder(this, room)));
+            LinearLayout olderRow = Ui.row(this);
+            olderRow.setGravity(android.view.Gravity.CENTER);
+            olderRow.addView(older);
+            messages.addView(olderRow);
+        }
         java.util.Map<Long, JSONObject> byId = new java.util.HashMap<>();
         for (JSONObject m : visible) byId.put(m.optLong("id", 0), m);
         boolean dividerShown = false;
@@ -361,8 +483,12 @@ public class BridgeActivity extends Activity {
                             : t("Tidak ada pesan yang cocok dengan pencarian.", "No messages match the search."),
                     null, null));
         }
-        if (maxId > 0)
-            Store.setSetting(this, "bridge_last_read_id", String.valueOf(maxId));
+        if (maxId > 0) {
+            Store.setSetting(this, "bridge_last_read_" + currentRoom,
+                    String.valueOf(maxId));
+            if (Bridge.DEFAULT_ROOM.equals(currentRoom))
+                Store.setSetting(this, "bridge_last_read_id", String.valueOf(maxId));
+        }
         scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
     }
 
@@ -422,6 +548,30 @@ public class BridgeActivity extends Activity {
         body.setMaxWidth(textMax);
         body.setPadding(0, Ui.dp(this, 2), 0, 0);
         c.addView(body);
+        StringBuilder badge = new StringBuilder();
+        if (m.optBoolean("pinned", false))
+            badge.append(t("📌 Terpin", "📌 Pinned"));
+        String task = m.optString("task", "");
+        if ("open".equals(task)) {
+            if (badge.length() > 0) badge.append("  ·  ");
+            badge.append(t("☐ Tugas", "☐ Task"));
+        } else if ("done".equals(task)) {
+            if (badge.length() > 0) badge.append("  ·  ");
+            badge.append(t("☑ Tugas selesai", "☑ Task done"));
+        }
+        String attName = m.optString("attachmentName", "");
+        if (!attName.isEmpty()) {
+            if (badge.length() > 0) badge.append("  ·  ");
+            badge.append(t("📎 Lampiran: ", "📎 Attachment: ")).append(attName)
+                    .append(t(" (unggah/unduh berkas belum ada di Remuse)",
+                            " (file upload/download is not in Remuse yet)"));
+        }
+        if (badge.length() > 0) {
+            TextView bv = Ui.muted(this, badge.toString(), 12);
+            bv.setMaxWidth(textMax);
+            bv.setPadding(0, Ui.dp(this, 4), 0, 0);
+            c.addView(bv);
+        }
         JSONObject reactions = m.optJSONObject("reactions");
         if (reactions != null && reactions.length() > 0) {
             StringBuilder rb = new StringBuilder();
@@ -464,6 +614,35 @@ public class BridgeActivity extends Activity {
             toast(t("Pesan disalin", "Message copied"));
         });
         actions.addView(copy);
+        if (bridgeMode == Bridge.MODE_MT && !m.optBoolean("deleted", false)) {
+            String room = currentRoom;
+            Button pin = Ui.smallIconButton(this, Ui.I_PIN,
+                    m.optBoolean("pinned", false)
+                            ? t("Lepas pin pesan", "Unpin message")
+                            : t("Pin pesan", "Pin message"), false);
+            pin.setOnClickListener(v -> runOp(null,
+                    () -> Bridge.mtMessageAction(this, room, key, "pin")));
+            actions.addView(pin);
+            Button taskBtn = Ui.smallIconButton(this, Ui.I_CHECK,
+                    t("Tugas: jadikan tugas / selesai / lepas",
+                            "Task: make task / done / clear"), false);
+            taskBtn.setOnClickListener(v -> runOp(null,
+                    () -> Bridge.mtMessageAction(this, room, key, "task")));
+            actions.addView(taskBtn);
+            if (own) {
+                Button del = Ui.smallIconButton(this, Ui.I_TRASH,
+                        t("Tarik pesan ini", "Withdraw this message"), false);
+                del.setOnClickListener(v -> Ui.dialog(this)
+                        .setTitle(t("Tarik pesan?", "Withdraw message?"))
+                        .setMessage(t("Pesan menjadi tanda terhapus (tombstone) untuk semua anggota. Isi dikosongkan di server.",
+                                "The message becomes a tombstone for all members. Its content is cleared on the server."))
+                        .setPositiveButton(t("Tarik", "Withdraw"), (d, w) -> runOp(null,
+                                () -> Bridge.mtMessageAction(this, room, key, "delete")))
+                        .setNegativeButton(t("Batal", "Cancel"), null)
+                        .show());
+                actions.addView(del);
+            }
+        }
         if (!own && !text.isEmpty()) {
             Button account = Ui.smallIconButton(this, Ui.I_BOLT,
                     t("Minta akun Remuse membalas di ruangan ini",
@@ -476,17 +655,8 @@ public class BridgeActivity extends Activity {
     }
 
     private void toggleReaction(String key, String emoji) {
-        if (busy) return;
-        busy = true;
-        new Thread(() -> {
-            Bridge.Result r = Bridge.toggleReaction(this, key, emoji);
-            ui.post(() -> {
-                busy = false;
-                if (!r.error.isEmpty()) { status.setText(r.error); return; }
-                doc = r.doc;
-                render();
-            });
-        }).start();
+        String room = currentRoom;
+        runOp(null, () -> Bridge.toggleReaction(this, room, key, emoji));
     }
 
     /** Akun Remuse membalas pesan Bridge lewat job Talk; balasan diposting kembali. */
@@ -513,6 +683,7 @@ public class BridgeActivity extends Activity {
                         extra.put("room", "bridge");
                         extra.put("bridge", true);
                         extra.put("bridgeReplyTo", m.optLong("id", 0));
+                        extra.put("bridgeRoom", currentRoom);
                     } catch (Exception ignored) {}
                     String jobId = Jobs.start(this, "talk", prompt,
                             java.util.Collections.singletonList(slot), extra);
@@ -525,5 +696,247 @@ public class BridgeActivity extends Activity {
                             + t(" membalas… balasan masuk ke ruangan ini.",
                                     " to reply… the reply will land in this room."));
                 }).show();
+    }
+
+    // ---- Multi-ruang (item 17): chip + dialog ruangan ----
+
+    private void renderRoomChips() {
+        if (roomRow == null) return;
+        roomRow.removeAllViews();
+        if (bridgeMode != Bridge.MODE_MT || bridgeRooms == null) {
+            String title = doc == null ? "Muse Talk"
+                    : doc.optString("roomName", "Muse Talk");
+            Button chip = Ui.chipButton(this, title, true);
+            chip.setContentDescription(t("Ruangan ", "Room ") + title
+                    + t(", mode dokumen lama satu ruangan",
+                            ", legacy document mode, one room"));
+            roomRow.addView(chip);
+            return;
+        }
+        for (int i = 0; i < bridgeRooms.length(); i++) {
+            JSONObject room = bridgeRooms.optJSONObject(i);
+            if (room == null) continue;
+            String slug = room.optString("slug", "");
+            if (!Bridge.slugOk(slug)) continue;
+            boolean active = slug.equals(currentRoom);
+            Button chip = Ui.chipButton(this,
+                    room.optString("title", slug), active);
+            chip.setContentDescription(t("Buka ruangan ", "Open room ")
+                    + room.optString("title", slug));
+            chip.setOnClickListener(v -> {
+                if (slug.equals(currentRoom) || busy) return;
+                currentRoom = slug;
+                Store.setSetting(this, "bridge_room", slug);
+                clearQuote();
+                doc = null;
+                render();
+                load(true);
+            });
+            roomRow.addView(chip);
+        }
+    }
+
+    private EditText dialogField(LinearLayout form, String label, String hint) {
+        TextView l = Ui.muted(this, label, 13);
+        l.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 2));
+        form.addView(l);
+        EditText e = new EditText(this);
+        e.setHint(hint);
+        e.setSingleLine(true);
+        e.setContentDescription(label);
+        Ui.input(e);
+        form.addView(e);
+        return e;
+    }
+
+    private void migrationHintDialog(String actionId, String actionEn) {
+        Ui.dialog(this)
+                .setTitle(t(actionId, actionEn))
+                .setMessage(t("Fitur ini perlu mode multi-ruang (mt_*). Server Anda masih mode dokumen lama — ruangan sekarang tetap jalan persis seperti sebelumnya.\n\nLangkah migrasi:\n1. Buka proyek Supabase Anda > SQL Editor > New query.\n2. Tempel seluruh isi file supabase-talk-bridge.sql dari repo Remuse, lalu Run (aman diulang; pesan lama ikut pindah ke ruangan \"umum\", dokumen lama tidak dihapus).\n3. Kembali ke sini dan ketuk muat ulang.\n\nSesudah migrasi semua klien Bridge harus versi baru; klien lama yang masih menulis dokumen lama membuat ruangan terbelah.",
+                        "This feature needs multi-room mode (mt_*). Your server is still in legacy document mode — the current room keeps working exactly as before.\n\nMigration steps:\n1. Open your Supabase project > SQL Editor > New query.\n2. Paste the whole supabase-talk-bridge.sql file from the Remuse repo, then Run (safe to re-run; old messages move to the \"umum\" room, the legacy document is not deleted).\n3. Come back here and tap reload.\n\nAfter migration every Bridge client must be the new version; an old client still writing the legacy document splits the room."))
+                .setPositiveButton(t("Mengerti", "Got it"), null)
+                .show();
+    }
+
+    private void createRoomDialog() {
+        if (bridgeMode != Bridge.MODE_MT) {
+            migrationHintDialog("Buat ruangan", "Create room");
+            return;
+        }
+        LinearLayout form = Ui.col(this);
+        EditText name = dialogField(form, t("Nama ruangan baru", "New room name"),
+                t("mis. Proyek Website", "e.g. Website Project"));
+        form.addView(Ui.muted(this, t(
+                "Ruangan dibuat di server Supabase Anda sendiri. Undangan berisi URL server + kode ruangan; kunci anon tetap harus dibagikan terpisah dan adalah kunci ruangan penuh.",
+                "The room is created on your own Supabase server. The invite carries the server URL + room code; the anon key must still be shared separately and is a full room key."), 12));
+        Ui.dialog(this)
+                .setTitle(t("Buat ruangan", "Create room"))
+                .setView(form)
+                .setPositiveButton(t("Buat", "Create"), (d, w) -> {
+                    String title = name.getText().toString().trim();
+                    if (title.isEmpty()) {
+                        toast(t("Nama ruangan kosong", "Room name is empty"));
+                        return;
+                    }
+                    runOp(t("Membuat ruangan…", "Creating room…"),
+                            () -> Bridge.createRoom(this, title));
+                })
+                .setNegativeButton(t("Batal", "Cancel"), null)
+                .show();
+    }
+
+    private void joinRoomDialog() {
+        if (bridgeMode != Bridge.MODE_MT) {
+            migrationHintDialog("Gabung ruangan", "Join room");
+            return;
+        }
+        LinearLayout form = Ui.col(this);
+        EditText slug = dialogField(form, t("Kode ruangan", "Room code"),
+                t("dari undangan, mis. proyek-website", "from the invite, e.g. website-project"));
+        EditText code = dialogField(form, t("Kode undangan", "Invite code"),
+                t("dari undangan", "from the invite"));
+        form.addView(Ui.muted(this, t(
+                "Jujur: kode undangan dicek di aplikasi dan hanya pengaman sosial. Kunci keamanan sebenarnya adalah kunci anon server ini — siapa pun pemegangnya bisa masuk semua ruangan.",
+                "Honestly: the invite code is checked in the app and is only a social guard. The real security key is this server's anon key — anyone holding it can enter every room."), 12));
+        Ui.dialog(this)
+                .setTitle(t("Gabung ruangan", "Join room"))
+                .setView(form)
+                .setPositiveButton(t("Gabung", "Join"), (d, w) -> runOp(
+                        t("Bergabung…", "Joining…"),
+                        () -> Bridge.joinRoom(this,
+                                slug.getText().toString(), code.getText().toString())))
+                .setNegativeButton(t("Batal", "Cancel"), null)
+                .show();
+    }
+
+    private void inviteDialog() {
+        if (bridgeMode != Bridge.MODE_MT) {
+            migrationHintDialog("Undangan ruangan", "Room invite");
+            return;
+        }
+        String invite = Bridge.inviteText(this, doc, currentRoom);
+        Ui.dialog(this)
+                .setTitle(t("Undangan ruangan", "Room invite"))
+                .setMessage(invite)
+                .setPositiveButton(t("Salin undangan", "Copy invite"), (d, w) -> {
+                    ClipboardManager cm = (ClipboardManager)
+                            getSystemService(CLIPBOARD_SERVICE);
+                    if (cm != null)
+                        cm.setPrimaryClip(ClipData.newPlainText(
+                                "Undangan Muse Talk Bridge", invite));
+                    toast(t("Undangan disalin. Ingat: kunci anon = kunci ruangan penuh.",
+                            "Invite copied. Remember: the anon key is a full room key."));
+                })
+                .setNeutralButton(t("Ganti kode undangan", "Rotate invite code"),
+                        (d, w) -> {
+                            String room = currentRoom;
+                            runOp(null, () -> Bridge.rotateInvite(this, room));
+                        })
+                .setNegativeButton(t("Tutup", "Close"), null)
+                .show();
+    }
+
+    private void membersDialog() {
+        if (bridgeMode != Bridge.MODE_MT) {
+            migrationHintDialog("Anggota ruangan", "Room members");
+            return;
+        }
+        JSONArray members = doc == null ? null : doc.optJSONArray("members");
+        List<String> names = new ArrayList<>();
+        List<String> labels = new ArrayList<>();
+        String me = Bridge.displayName(this);
+        for (int i = 0; members != null && i < members.length(); i++) {
+            JSONObject m = members.optJSONObject(i);
+            if (m == null || m.optString("name", "").isEmpty()) continue;
+            String name = m.optString("name");
+            names.add(name);
+            StringBuilder label = new StringBuilder(name);
+            if (name.equals(me)) label.append(t(" (Anda)", " (you)"));
+            if (m.optBoolean("protected", false))
+                label.append(t(" · dilindungi 🛡", " · protected 🛡"));
+            if (m.optBoolean("kicked", false))
+                label.append(t(" · dikeluarkan", " · removed"));
+            labels.add(label.toString());
+        }
+        if (names.isEmpty()) {
+            toast(t("Belum ada anggota terbaca", "No members loaded yet"));
+            return;
+        }
+        Ui.dialog(this)
+                .setTitle(t("Anggota ruangan", "Room members"))
+                .setItems(labels.toArray(new String[0]), (d, which) -> {
+                    String name = names.get(which);
+                    JSONObject target = null;
+                    for (int i = 0; members != null && i < members.length(); i++) {
+                        JSONObject m = members.optJSONObject(i);
+                        if (m != null && name.equals(m.optString("name", "")))
+                            target = m;
+                    }
+                    boolean kicked = target != null && target.optBoolean("kicked", false);
+                    boolean prot = target != null && target.optBoolean("protected", false);
+                    List<String> actions = new ArrayList<>();
+                    List<String> codes = new ArrayList<>();
+                    if (name.equals(me) && !prot) {
+                        actions.add(t("Lindungi nama saya 🛡", "Protect my name 🛡"));
+                        codes.add("protect");
+                    }
+                    if (!name.equals(me) && !kicked) {
+                        actions.add(t("Keluarkan dari ruangan (kick)",
+                                "Remove from room (kick)"));
+                        codes.add("kick");
+                    }
+                    if (!name.equals(me) && kicked) {
+                        actions.add(t("Izinkan masuk lagi", "Allow back in"));
+                        codes.add("unkick");
+                    }
+                    if (actions.isEmpty()) {
+                        toast(prot
+                                ? t("Nama dilindungi: tidak bisa di-kick lewat aplikasi.",
+                                        "Protected name: cannot be kicked from the app.")
+                                : t("Tidak ada aksi untuk anggota ini.",
+                                        "No actions for this member."));
+                        return;
+                    }
+                    String room = currentRoom;
+                    Ui.dialog(this)
+                            .setTitle(name)
+                            .setMessage(t("Jujur: kick adalah pengaman sosial di aplikasi yang jujur — kunci anon tetap kunci ruangan penuh. Nama dilindungi ditolak database untuk di-kick.",
+                                    "Honestly: kick is a social guard in honest apps — the anon key is still a full room key. Protected names are refused kick by the database."))
+                            .setItems(actions.toArray(new String[0]), (d2, w2) ->
+                                    runOp(null, () -> Bridge.memberAction(
+                                            this, room, name, codes.get(w2))))
+                            .show();
+                })
+                .show();
+    }
+
+    private void pinnedDialog() {
+        if (bridgeMode != Bridge.MODE_MT) {
+            migrationHintDialog("Pin & tugas", "Pins & tasks");
+            return;
+        }
+        List<JSONObject> visible = Bridge.visibleMessages(doc, currentRoom);
+        StringBuilder sb = new StringBuilder();
+        for (JSONObject m : visible) {
+            boolean pinned = m.optBoolean("pinned", false);
+            String task = m.optString("task", "");
+            if (!pinned && task.isEmpty()) continue;
+            if (sb.length() > 0) sb.append("\n\n");
+            if (pinned) sb.append("📌 ");
+            if ("open".equals(task)) sb.append("☐ ");
+            else if ("done".equals(task)) sb.append("☑ ");
+            sb.append(m.optString("from", "?")).append(": ")
+                    .append(m.optBoolean("deleted", false)
+                            ? t("(pesan ditarik)", "(message withdrawn)")
+                            : m.optString("text", ""));
+        }
+        Ui.dialog(this)
+                .setTitle(t("Pin & tugas ruangan ini", "Pins & tasks in this room"))
+                .setMessage(sb.length() == 0
+                        ? t("Belum ada pesan terpin atau tugas. Gunakan tombol pin/centang pada pesan.",
+                                "No pinned messages or tasks yet. Use the pin/check buttons on a message.")
+                        : sb.toString())
+                .setPositiveButton(t("Tutup", "Close"), null)
+                .show();
     }
 }

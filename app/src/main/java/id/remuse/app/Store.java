@@ -457,7 +457,10 @@ public final class Store {
     public static void saveUsage(Context c, int slot, JSONObject o) {
         putJson(c, "usage_" + slot + ".json", o);
         try {
-            int ls = limitState(c, slot);
+            // Notifikasi ambang hanya dari bacaan berhasil; data lama
+            // yang dipertahankan sesudah gagal baca bukan data segar.
+            int ls = o.optBoolean("ok", false) ? limitState(c, slot)
+                    : Features.LIMIT_NONE;
             if (ls == Features.LIMIT_OVER) {
                 long last = 0;
                 try { last = Long.parseLong(setting(c, "limit_notified_" + slot, "0")); } catch (Exception ignored) {}
@@ -532,6 +535,131 @@ public final class Store {
         } catch (Exception ignored) {}
     }
 
+    // --- template proxy bernama (v1.1.3): dipakai ulang antar akun
+    //     lewat dialog Tambah/Edit akun saja (satu pintu). Isi file
+    //     proxy_templates.json TANPA password; password terenkripsi
+    //     Keystore via Extras (sama seperti proxy per akun), tidak
+    //     ikut ekspor pengaturan. ---
+    public static final int PROXY_TEMPLATE_MAX = 20;
+    public static final int TPL_SAVED = 1, TPL_REPLACED = 2,
+            TPL_INVALID = 0, TPL_FULL = -1, TPL_SECRET_FAIL = -2;
+
+    /** Semua template; "pass" diisi dari Keystore (tidak dari file). */
+    public static JSONArray proxyTemplates(Context c) {
+        JSONArray a = jsonArray(c, "proxy_templates.json");
+        try {
+            JSONArray out = new JSONArray(a.toString());
+            boolean migrated = false;
+            for (int i = 0; i < out.length(); i++) {
+                JSONObject o = out.optJSONObject(i);
+                if (o == null) continue;
+                String id = o.optString("id", "");
+                String plain = o.optString("pass", "");
+                if (!plain.isEmpty() && !id.isEmpty()) {
+                    // Data polos lama (bukan tulisan jalur ini): enkripsi,
+                    // lalu bersihkan dari file di bawah.
+                    if (Extras.saveSecret(c, "proxy_tpl_pass_" + id, plain))
+                        migrated = true;
+                } else if (!id.isEmpty()) {
+                    String dec = Extras.secret(c, "proxy_tpl_pass_" + id);
+                    if (!dec.isEmpty()) o.put("pass", dec);
+                }
+            }
+            if (migrated) {
+                JSONArray clean = new JSONArray(out.toString());
+                for (int i = 0; i < clean.length(); i++) {
+                    JSONObject o = clean.optJSONObject(i);
+                    if (o != null) o.remove("pass");
+                }
+                write(c, "proxy_templates.json", clean.toString());
+            }
+            return out;
+        } catch (Exception e) { return a; }
+    }
+
+    /**
+     * Simpan/ganti template bernama dari objek proxy {type,host,port,
+     * user,pass}. Nama sama (abaikan kapital) menggantikan yang lama.
+     * Password tidak pernah ditulis polos: bila enkripsi Keystore
+     * gagal, penyimpanan dibatalkan (TPL_SECRET_FAIL), bukan polos.
+     */
+    public static int proxyTemplateSave(Context c, String name, JSONObject p) {
+        if (name == null || name.trim().isEmpty() || p == null) return TPL_INVALID;
+        String host = p.optString("host", "").trim();
+        int port = p.optInt("port", 0);
+        if (host.isEmpty() || port <= 0 || port > 65535) return TPL_INVALID;
+        final int[] result = {TPL_INVALID};
+        withLock(c, "proxy_templates.json", () -> { try {
+            JSONArray all = proxyTemplates(c);
+            String want = name.trim();
+            int replaceAt = -1;
+            for (int i = 0; i < all.length(); i++) {
+                JSONObject o = all.optJSONObject(i);
+                if (o != null && want.equalsIgnoreCase(o.optString("name", "")))
+                    replaceAt = i;
+            }
+            if (replaceAt < 0 && all.length() >= PROXY_TEMPLATE_MAX) {
+                result[0] = TPL_FULL;
+                return;
+            }
+            String id = replaceAt >= 0
+                    ? all.optJSONObject(replaceAt).optString("id", "")
+                    : "t" + System.currentTimeMillis();
+            if (id.isEmpty()) id = "t" + System.currentTimeMillis();
+            String pass = p.optString("pass", "");
+            if (!Extras.saveSecret(c, "proxy_tpl_pass_" + id, pass)
+                    && !pass.isEmpty()) {
+                result[0] = TPL_SECRET_FAIL;
+                return;
+            }
+            JSONObject entry = new JSONObject();
+            entry.put("id", id);
+            entry.put("name", want);
+            entry.put("type", p.optString("type", "http"));
+            entry.put("host", host);
+            entry.put("port", port);
+            entry.put("user", p.optString("user", ""));
+            entry.put("at", System.currentTimeMillis());
+            // Tulis ulang bersih: tidak ada "pass" dari entri mana pun.
+            JSONArray clean = new JSONArray();
+            for (int i = 0; i < all.length(); i++) {
+                if (i == replaceAt) { clean.put(entry); continue; }
+                JSONObject o = all.optJSONObject(i);
+                if (o == null) continue;
+                JSONObject copy = new JSONObject(o.toString());
+                copy.remove("pass");
+                clean.put(copy);
+            }
+            if (replaceAt < 0) clean.put(entry);
+            write(c, "proxy_templates.json", clean.toString());
+            result[0] = replaceAt >= 0 ? TPL_REPLACED : TPL_SAVED;
+        } catch (Exception ignored) {} });
+        return result[0];
+    }
+
+    /** Hapus template + password terenkripsinya. */
+    public static boolean proxyTemplateDelete(Context c, String id) {
+        if (id == null || id.isEmpty()) return false;
+        final boolean[] done = {false};
+        withLock(c, "proxy_templates.json", () -> { try {
+            JSONArray all = proxyTemplates(c);
+            JSONArray clean = new JSONArray();
+            for (int i = 0; i < all.length(); i++) {
+                JSONObject o = all.optJSONObject(i);
+                if (o == null) continue;
+                if (id.equals(o.optString("id", ""))) { done[0] = true; continue; }
+                JSONObject copy = new JSONObject(o.toString());
+                copy.remove("pass");
+                clean.put(copy);
+            }
+            if (done[0]) {
+                Extras.saveSecret(c, "proxy_tpl_pass_" + id, "");
+                write(c, "proxy_templates.json", clean.toString());
+            }
+        } catch (Exception ignored) {} });
+        return done[0];
+    }
+
     // --- log unduhan (30 terakhir) ---
     public static void logDownload(Context c, String line) {
         withLock(c, "download-log.txt", () -> {
@@ -555,6 +683,22 @@ public final class Store {
     public static boolean slotDesktop(Context c, int slot) { return json(c, "slots.json").optBoolean("desk" + slot, false); }
     public static void setSlotDesktop(Context c, int slot, boolean desk) {
         mutateJson(c, "slots.json", o -> { try { o.put("desk" + slot, desk); } catch (Exception ignored) {} });
+    }
+    /** v1.1.3 Mode Aman per slot: layer software + UA WebView asli
+     *  tanpa spoof, jalan keluar slot yang halamannya bermasalah.
+     *  Dibaca saat WebView slot dibuat (configureWebView); mengubahnya
+     *  berlaku sesudah tab akun ditutup lalu dibuka lagi. */
+    public static boolean slotSafeMode(Context c, int slot) { return json(c, "slots.json").optBoolean("safe" + slot, false); }
+    public static void setSlotSafeMode(Context c, int slot, boolean safe) {
+        mutateJson(c, "slots.json", o -> { try { o.put("safe" + slot, safe); } catch (Exception ignored) {} });
+    }
+    /** v1.1.3 Enter = baris baru di kolom chat akun (default hidup;
+     *  kirim tetap tombol kirim). Dimatikan eksplisit = "0". */
+    public static boolean enterNewline(Context c) {
+        return !"0".equals(setting(c, "enter_newline", "1"));
+    }
+    public static void setEnterNewline(Context c, boolean on) {
+        setSetting(c, "enter_newline", on ? "1" : "0");
     }
 
     // --- template & riwayat broadcast ---
@@ -1052,6 +1196,22 @@ public final class Store {
         for (int i = 1; i <= SLOT_TOTAL; i++) if (slotUsed(c, i)) used.add(i);
         return Features.applyOrder(used, slotOrder(c));
     }
+    /**
+     * Urutan tampil layar utama (kisi & daftar, v1.1.3): favorit dulu,
+     * lalu terakhir dibuka (activeAt) di atas; urutan manual tersimpan
+     * jadi pemutus seri. Daftar lain (broadcast, cari, widget) tetap
+     * memakai orderedUsedSlots agar target/urutan mereka tidak berubah.
+     */
+    public static List<Integer> displayOrderedUsedSlots(Context c) {
+        List<Integer> used = orderedUsedSlots(c);
+        java.util.Set<Integer> favs = new java.util.HashSet<>();
+        Map<Integer, Long> active = new HashMap<>();
+        for (int slot : used) {
+            if (slotFav(c, slot)) favs.add(slot);
+            active.put(slot, activeAt(c, slot));
+        }
+        return Features.favRecentOrder(used, favs, active);
+    }
     public static long slotLimit(Context c, int slot) { return json(c, "slots.json").optLong("limit" + slot, 0); }
     public static void setSlotLimit(Context c, int slot, long limit) {
         mutateJson(c, "slots.json", o -> { try { o.put("limit" + slot, limit); } catch (Exception ignored) {} });
@@ -1185,6 +1345,7 @@ public final class Store {
         setSlotGroup(c, to, groupId(c, from));
         setSlotTag(c, to, slotTag(c, from));
         setSlotDesktop(c, to, slotDesktop(c, from));
+        setSlotSafeMode(c, to, slotSafeMode(c, from));
         setSlotLimit(c, to, slotLimit(c, from));
         setSlotLimitSkip(c, to, slotLimitSkip(c, from));
         try { saveProxy(c, "slot" + to, new JSONObject(proxyRaw(c, "slot" + from).toString())); }
@@ -1546,8 +1707,9 @@ public final class Store {
                 String note = slotNote(c, slot);
                 boolean fav = slotFav(c, slot);
                 boolean desk = slotDesktop(c, slot);
+                boolean safe = slotSafeMode(c, slot);
                 if (tag == 0 && group.isEmpty() && threshold <= 0 && !limitSkip
-                        && note.isEmpty() && !fav && !desk) continue;
+                        && note.isEmpty() && !fav && !desk && !safe) continue;
                 JSONObject m = new JSONObject();
                 m.put("tag", tag);
                 m.put("group", group);
@@ -1556,6 +1718,7 @@ public final class Store {
                 m.put("note", note);
                 m.put("fav", fav);
                 m.put("desk", desk);
+                m.put("safe", safe);
                 slots.put(String.valueOf(slot), m);
             }
             slotsMeta.put("slots", slots);
@@ -1831,6 +1994,9 @@ public final class Store {
                         }
                         if (m.has("desk") && m.optBoolean("desk", false) != slotDesktop(c, slot)) {
                             setSlotDesktop(c, slot, m.optBoolean("desk", false)); changed = true;
+                        }
+                        if (m.has("safe") && m.optBoolean("safe", false) != slotSafeMode(c, slot)) {
+                            setSlotSafeMode(c, slot, m.optBoolean("safe", false)); changed = true;
                         }
                         if (changed) applied++;
                     }

@@ -36,6 +36,7 @@ import android.graphics.drawable.Icon;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextWatcher;
+import androidx.webkit.WebViewFeature;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import java.io.File;
@@ -89,6 +90,11 @@ public class MainActivity extends Activity {
     private List<Integer> pendingExportSlots = new ArrayList<>();
     private long pendingExportStartedAt = 0;
     private String syncJobId = "";
+    // v1.1.3: baca kuota otomatis semua akun tertaut, per batch
+    // sebesar cap hangat, berantai sesudah batch sebelumnya selesai.
+    private String autoUsageJobId = "";
+    private final java.util.Set<Integer> autoUsageAttempted =
+            new java.util.HashSet<>();
     private final java.util.concurrent.atomic.AtomicBoolean updateBusy =
             new java.util.concurrent.atomic.AtomicBoolean(false);
     private static final Object PROXY_TEST_LOCK = new Object();
@@ -955,7 +961,8 @@ public class MainActivity extends Activity {
     // ---------- tab Akun ----------
     private void renderAccounts() {
         boolean grid = !"list".equals(Store.setting(this, "layout", "grid"));
-        List<Integer> used = Store.orderedUsedSlots(this), free = new ArrayList<>();
+        // v1.1.3: favorit dulu, lalu terakhir dibuka di atas (kisi & daftar).
+        List<Integer> used = Store.displayOrderedUsedSlots(this), free = new ArrayList<>();
         for (int i = 1; i <= Store.SLOT_TOTAL; i++) if (!Store.slotUsed(this, i)) free.add(i);
         int totalUsed = used.size();
         if (!searchQuery.trim().isEmpty()) {
@@ -968,6 +975,10 @@ public class MainActivity extends Activity {
                     && !String.valueOf(slot).equals(q));
         }
         if (!groupFilter.isEmpty()) used.removeIf(slot -> !groupFilter.equals(Store.groupId(this, slot)));
+        // v1.1.3: statistik ringkas + peringatan WebView di kepala layar.
+        content.addView(homeStatsCard());
+        View webViewWarn = webViewWarningCard();
+        if (webViewWarn != null) content.addView(webViewWarn);
         // D3: kartu ringkas saat mati; saat aktif cukup banner di atas
         // (ketuk banner untuk mematikan), tanpa kartu permanen besar.
         if (!Store.privacyMode(this)) {
@@ -1022,7 +1033,8 @@ public class MainActivity extends Activity {
         content.addView(searchCard);
         content.addView(groupChips());
         TextView head = Ui.muted(this, t("Akun tertaut di perangkat ini", "Accounts linked on this device")
-                + " \u00b7 " + totalUsed + "/" + Store.SLOT_TOTAL, Ui.TYPE_CAPTION);
+                + t(" \u00b7 favorit & terakhir dibuka di atas",
+                        " \u00b7 favorites & recently opened first"), Ui.TYPE_CAPTION);
         head.setPadding(Ui.dp(this, Ui.SP_16), Ui.dp(this, Ui.SP_8),
                 Ui.dp(this, Ui.SP_16), Ui.dp(this, Ui.SP_4));
         content.addView(head);
@@ -1038,6 +1050,16 @@ public class MainActivity extends Activity {
                 "Audit all linked accounts: session, chat box, proxy, and tokens"));
         auditAll.setOnClickListener(v -> auditAllAccounts());
         quickRow.addView(auditAll, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Button bestQuota = Ui.button(this,
+                t("Kuota terbanyak", "Most quota"), true);
+        Ui.setIconText(bestQuota, Ui.I_BOLT,
+                t("Kuota terbanyak", "Most quota"));
+        bestQuota.setContentDescription(t(
+                "Buka akun dengan sisa kuota terbesar dari data pemakaian segar",
+                "Open the account with the most quota left from fresh usage data"));
+        bestQuota.setOnClickListener(v -> openBestQuotaAccount());
+        quickRow.addView(bestQuota, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         content.addView(quickRow);
         if (totalUsed > 0) {
@@ -1267,8 +1289,8 @@ public class MainActivity extends Activity {
         statusRow.addView(status);
         cell.addView(statusRow, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        TextView quota = Ui.muted(this, quotaLine(slot), Ui.TYPE_CAPTION);
-        quota.setGravity(Gravity.CENTER); quota.setMaxLines(1);
+        TextView quota = Ui.text(this, quotaLine(slot), Ui.TYPE_SMALL, true);
+        quota.setGravity(Gravity.CENTER); quota.setMaxLines(2);
         quota.setEllipsize(android.text.TextUtils.TruncateAt.END);
         cell.addView(quota, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -1320,8 +1342,8 @@ public class MainActivity extends Activity {
         st.setEllipsize(android.text.TextUtils.TruncateAt.END);
         statusRow.addView(st);
         texts.addView(statusRow);
-        TextView quota = Ui.muted(this, quotaLine(slot), Ui.TYPE_SMALL);
-        quota.setSingleLine(true);
+        TextView quota = Ui.text(this, quotaLine(slot), Ui.TYPE_BODY, true);
+        quota.setMaxLines(2);
         quota.setEllipsize(android.text.TextUtils.TruncateAt.END);
         texts.addView(quota);
         row.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -1381,25 +1403,233 @@ public class MainActivity extends Activity {
             return false;
         });
     }
-    /** v1.1.2: kuota langsung terlihat di kartu akun layar utama. */
+    private static String pctText(double pct) {
+        String s = String.format(java.util.Locale.US, "%.1f", pct);
+        return s.endsWith(".0") ? s.substring(0, s.length() - 2) : s;
+    }
+    /** Umur data kuota yang jujur: "baru saja"/"5 mnt lalu"/"2 jam lalu". */
+    private String usageAgeText(long at) {
+        if (at <= 0) return "";
+        long ageMin = Math.max(0, (System.currentTimeMillis() - at) / 60_000);
+        if (ageMin < 1) return t("baru saja", "just now");
+        if (ageMin < 60) return ageMin + t(" mnt lalu", " min ago");
+        long ageHour = ageMin / 60;
+        if (ageHour < 24) return ageHour + t(" jam lalu", " h ago");
+        return (ageHour / 24) + t(" hari lalu", " d ago");
+    }
+    /**
+     * Kuota langsung terlihat di kartu akun (v1.1.2), diperjelas
+     * v1.1.3: angka + reset + sumber bacaan (data/tampilan) + umur
+     * data; gagal baca terakhir ditandai tanpa menghapus angka lama.
+     */
     private String quotaLine(int slot) {
         JSONObject u = Store.usage(this, slot);
         boolean hasWeekly = u.has("weeklyUsedPct");
         String extra = u.optString("tokensLeft", "");
-        if (!hasWeekly && extra.isEmpty())
+        if (!hasWeekly && extra.isEmpty() && !u.has("extraUsedPct"))
             return t("Kuota belum terbaca", "Quota not read yet");
         StringBuilder b = new StringBuilder();
         if (hasWeekly) b.append(t("Mingguan ", "Weekly "))
-                .append(String.format(java.util.Locale.US, "%.1f%%",
-                        u.optDouble("weeklyUsedPct")))
+                .append(pctText(u.optDouble("weeklyUsedPct"))).append("%")
                 .append(t(" terpakai", " used"));
         if (!extra.isEmpty()) {
             if (b.length() > 0) b.append(" \u00b7 ");
             b.append(t("Ekstra tersisa ", "Extra left ")).append(extra);
+        } else if (u.has("extraUsedPct")) {
+            if (b.length() > 0) b.append(" \u00b7 ");
+            b.append(t("Ekstra ", "Extra "))
+                    .append(pctText(u.optDouble("extraUsedPct"))).append("%")
+                    .append(t(" terpakai", " used"));
         }
-        if (!usageFresh(u)) b.append(t(" \u00b7 data basi", " \u00b7 stale data"));
+        String reset = u.optString("weeklyReset", "");
+        if (!reset.isEmpty()) b.append(" \u00b7 ")
+                .append(t("reset ", "resets ")).append(reset);
+        String source = u.optString("source", "");
+        if ("data".equals(source)) b.append(t(" \u00b7 data", " \u00b7 data"));
+        else if ("ui".equals(source))
+            b.append(t(" \u00b7 tampilan", " \u00b7 page"));
+        String age = usageAgeText(u.optLong("at", 0));
+        if (!age.isEmpty()) b.append(" \u00b7 ").append(age);
+        if (!u.optBoolean("ok", false)
+                && u.optLong("lastAttemptAt", 0) > u.optLong("at", 0))
+            b.append(t(" \u00b7 gagal baca terakhir", " \u00b7 last read failed"));
+        else if (!usageFresh(u))
+            b.append(t(" \u00b7 data basi", " \u00b7 stale data"));
         return b.toString();
     }
+
+    /** Sisa token ekstra: angka mentah bila ada, else parse teksnya. -1 = tidak diketahui. */
+    private long tokensLeftOf(JSONObject u) {
+        if (u == null) return -1;
+        if (u.has("tokensLeftRaw")) return u.optLong("tokensLeftRaw", -1);
+        return Features.parseTokens(u.optString("tokensLeft", ""));
+    }
+
+    /**
+     * Pindah cepat ke akun sisa kuota terbesar (v1.1.3): skor dari
+     * data usage SEGAR saja (<24 jam, Features.quotaScore). Belum ada
+     * data segar = toast jujur, tidak membuka akun tebakan.
+     */
+    private void openBestQuotaAccount() {
+        List<Integer> used = Store.orderedUsedSlots(this);
+        if (used.isEmpty()) {
+            toast(t("Belum ada akun tertaut", "No linked accounts yet"));
+            return;
+        }
+        int best = -1;
+        double bestScore = Double.NaN;
+        boolean anyStale = false;
+        for (int slot : used) {
+            JSONObject u = Store.usage(this, slot);
+            double score = Features.quotaScore(tokensLeftOf(u),
+                    u.has("weeklyUsedPct") ? u.optDouble("weeklyUsedPct", -1) : -1);
+            if (Double.isNaN(score)) continue;
+            if (!usageFresh(u)) { anyStale = true; continue; }
+            if (best < 0 || score > bestScore) { best = slot; bestScore = score; }
+        }
+        if (best < 0) {
+            toast(anyStale
+                    ? t("Data kuota yang ada sudah basi (>24 jam), jadi belum bisa menentukan akun terbanyak. Ketuk Audit semua akun untuk membaca ulang.",
+                            "Existing quota data is stale (>24 h), so the best account cannot be determined yet. Tap Audit all accounts to re-read it.")
+                    : t("Belum ada data kuota terbaca, jadi belum bisa menentukan akun terbanyak. Ketuk Audit semua akun untuk membaca kuota.",
+                            "No quota data read yet, so the best account cannot be determined. Tap Audit all accounts to read quotas."));
+            return;
+        }
+        toast(t("Membuka akun kuota terbanyak: ", "Opening the account with the most quota: ")
+                + Store.displayName(this, best) + " \u00b7 " + quotaLine(best));
+        openSlot(best);
+    }
+
+    /**
+     * Statistik ringkas kepala layar utama (v1.1.3): akun tertaut x/20,
+     * tab hangat, total ekstra tersisa dari usage segar saja. Belum
+     * ada data segar = ditulis apa adanya, bukan angka tebakan.
+     */
+    private View homeStatsCard() {
+        List<Integer> used = Store.orderedUsedSlots(this);
+        int warm = 0;
+        for (int slot : used) if (Store.isWarm(this, slot)) warm++;
+        long totalExtra = 0;
+        int freshKnown = 0, staleKnown = 0;
+        for (int slot : used) {
+            JSONObject u = Store.usage(this, slot);
+            long tok = tokensLeftOf(u);
+            if (tok < 0) continue;
+            if (usageFresh(u)) { totalExtra += tok; freshKnown++; }
+            else staleKnown++;
+        }
+        LinearLayout card = Ui.cardView(this);
+        LinearLayout head = Ui.row(this);
+        head.addView(Ui.icon(this, Ui.I_GAUGE, 16, Ui.ACCENT));
+        head.addView(Ui.text(this, "  " + t("Ringkasan", "Summary"), 17, true));
+        card.addView(head);
+        String extraLine = freshKnown > 0
+                ? t("Total ekstra tersisa ", "Total extra left ")
+                        + Features.formatTokens(totalExtra, Store.en(this))
+                        + " (" + Store.countLabel(this, freshKnown,
+                                "akun data segar", "account with fresh data",
+                                "accounts with fresh data") + ")"
+                : t("Total ekstra tersisa: belum ada data kuota segar",
+                        "Total extra left: no fresh quota data yet");
+        if (staleKnown > 0)
+            extraLine += " \u00b7 " + Store.countLabel(this, staleKnown,
+                    "akun data basi tidak dihitung",
+                    "account with stale data excluded",
+                    "accounts with stale data excluded");
+        card.addView(Ui.muted(this,
+                t("Akun tertaut ", "Linked accounts ") + used.size() + "/" + Store.SLOT_TOTAL
+                        + " \u00b7 " + Store.countLabel(this, warm, "tab hangat",
+                                "warm tab", "warm tabs")
+                        + "\n" + extraLine, 14));
+        return card;
+    }
+
+    /**
+     * Fitur WebView yang relevan untuk Remuse dan status dukungannya
+     * di perangkat ini: {label, didukung, akibat bila tidak}.
+     * Proxy override = syarat proxy per akun (tanpa itu proxy
+     * fail-closed, lihat BaseAccountActivity); multi-profile =
+     * isolasi profil WebView (Remuse memakai folder data terpisah
+     * per akun, jadi ini keterangan, bukan pemblokir); safe browsing
+     * diaktifkan di halaman akun.
+     */
+    private List<String[]> webViewFeatureStatus() {
+        List<String[]> out = new ArrayList<>();
+        out.add(new String[]{
+                t("Override proxy WebView", "WebView proxy override"),
+                String.valueOf(WebViewFeature.isFeatureSupported(
+                        WebViewFeature.PROXY_OVERRIDE)),
+                t("proxy per akun tidak bisa dipasang; akun berproxy ditahan (fail-closed) agar tidak bocor ke jaringan sistem",
+                        "per-account proxy cannot be applied; proxied accounts are held (fail-closed) so they do not leak to the system network")});
+        out.add(new String[]{
+                t("Isolasi profil WebView (multi-profile)",
+                        "WebView profile isolation (multi-profile)"),
+                String.valueOf(WebViewFeature.isFeatureSupported(
+                        WebViewFeature.MULTI_PROFILE)),
+                t("Remuse tetap memakai folder data terpisah per akun; isolasi profil bawaan WebView tidak tersedia di perangkat ini",
+                        "Remuse still uses a separate data folder per account; built-in WebView profile isolation is unavailable on this device")});
+        out.add(new String[]{
+                "Safe Browsing WebView",
+                String.valueOf(WebViewFeature.isFeatureSupported(
+                        WebViewFeature.SAFE_BROWSING_ENABLE)),
+                t("peringatan situs berbahaya bawaan WebView tidak aktif",
+                        "the WebView built-in dangerous-site warning is inactive")});
+        return out;
+    }
+
+    /** Kartu peringatan WebView; null bila semua fitur relevan didukung. */
+    private View webViewWarningCard() {
+        List<String[]> unsupported = new ArrayList<>();
+        for (String[] f : webViewFeatureStatus())
+            if (!"true".equals(f[1])) unsupported.add(f);
+        if (unsupported.isEmpty()) return null;
+        LinearLayout card = Ui.cardView(this);
+        LinearLayout head = Ui.row(this);
+        head.addView(Ui.icon(this, Ui.I_WARN, 16, warnColor()));
+        TextView title = Ui.text(this, "  " + t(
+                "WebView perangkat ini tidak mendukung sebagian fitur",
+                "This device WebView does not support some features"), 15, true);
+        title.setTextColor(warnColor());
+        head.addView(title);
+        card.addView(head);
+        StringBuilder b = new StringBuilder();
+        for (String[] f : unsupported)
+            b.append("\u2022 ").append(f[0]).append(": ").append(f[2]).append("\n");
+        TextView body = Ui.muted(this, b.toString().trim(), 13);
+        body.setTextColor(warnColor());
+        card.addView(body);
+        card.setContentDescription(title.getText() + ". " + b.toString().trim());
+        return card;
+    }
+
+    /** Kartu status WebView di Pengaturan: selalu tampil, jujur per fitur. */
+    private View webViewStatusCard() {
+        LinearLayout card = Ui.cardView(this);
+        LinearLayout head = Ui.row(this);
+        head.addView(Ui.icon(this, Ui.I_GLOBE, 16, Ui.ACCENT));
+        head.addView(Ui.text(this, "  " + t("Dukungan WebView perangkat",
+                "Device WebView support"), 17, true));
+        card.addView(head);
+        String pkg = "";
+        try {
+            android.content.pm.PackageInfo info =
+                    android.webkit.WebView.getCurrentWebViewPackage();
+            if (info != null) pkg = info.packageName + " " + info.versionName;
+        } catch (Exception ignored) {}
+        if (!pkg.isEmpty())
+            card.addView(Ui.muted(this, "WebView: " + pkg, 13));
+        StringBuilder b = new StringBuilder();
+        for (String[] f : webViewFeatureStatus()) {
+            boolean ok = "true".equals(f[1]);
+            b.append(ok ? "\u2713 " : "\u2717 ").append(f[0]).append(" \u2014 ")
+                    .append(ok ? t("didukung", "supported")
+                            : t("tidak didukung: ", "not supported: ") + f[2])
+                    .append("\n");
+        }
+        card.addView(Ui.muted(this, b.toString().trim(), 13));
+        return card;
+    }
+
     private String statusLine(int slot) {
         JSONObject w = Store.work(this, slot);
         String base;
@@ -1419,6 +1649,7 @@ public class MainActivity extends Activity {
                 base += t(" gagal tes", " test failed");
         }
         if (Store.slotDesktop(this, slot)) base += " · desktop";
+        if (Store.slotSafeMode(this, slot)) base += " · " + t("mode aman", "safe mode");
         int ls = freshLimitState(slot);
         if (ls == Features.LIMIT_OVER) base += " · " + t("di bawah ambang token", "below token threshold");
         else if (ls == Features.LIMIT_NEAR) base += " · " + t("mendekati ambang token", "near token threshold");
@@ -1499,7 +1730,7 @@ public class MainActivity extends Activity {
             t("Nama, favorit & urutan", "Name, favorite & order"),
             t("Grup & tag warna", "Group & color tag"),
             t("Edit akun & ambang token", "Edit account & token threshold"),
-            t("Avatar, desktop & pintasan", "Avatar, desktop & shortcut"),
+            t("Avatar, desktop, mode aman & pintasan", "Avatar, desktop, safe mode & shortcut"),
             t("Salin pengaturan ke akun lain", "Copy settings to another account"),
             t("Catatan & riwayat akun", "Account note & history"),
             t("Reset akun (hapus login)…", "Reset account (delete login)…"),
@@ -1534,12 +1765,25 @@ public class MainActivity extends Activity {
                                 t("Hapus avatar khusus", "Remove custom avatar"),
                                 Store.slotDesktop(this, slot) ? t("Matikan mode desktop", "Turn off desktop mode")
                                         : t("Nyalakan mode desktop", "Turn on desktop mode"),
+                                Store.slotSafeMode(this, slot)
+                                        ? t("Matikan Mode Aman akun ini", "Turn off Safe Mode for this account")
+                                        : t("Nyalakan Mode Aman akun ini", "Turn on Safe Mode for this account"),
                                 t("Tambah pintasan di launcher", "Add launcher shortcut")},
                                 new Runnable[]{() -> pickAvatar(slot),
                                         () -> { Store.customAvatarFile(this, slot).delete(); render(); },
                                         () -> { Store.setSlotDesktop(this, slot, !Store.slotDesktop(this, slot));
                                                 toast(t("Mode desktop diubah. Buka ulang akun agar berlaku.",
                                                         "Desktop mode changed. Reopen the account to apply."));
+                                                render(); },
+                                        () -> { boolean on = !Store.slotSafeMode(this, slot);
+                                                Store.setSlotSafeMode(this, slot, on);
+                                                // Mode Aman dibaca saat WebView slot dibuat:
+                                                // tab hangat yang masih terbuka tetap lama.
+                                                toast(on
+                                                        ? t("Mode Aman dinyalakan (layer software + user-agent asli). Tutup tab akun ini lalu buka lagi agar berlaku.",
+                                                                "Safe Mode on (software layer + original user-agent). Close this account tab, then reopen it to apply.")
+                                                        : t("Mode Aman dimatikan. Tutup tab akun ini lalu buka lagi agar berlaku.",
+                                                                "Safe Mode off. Close this account tab, then reopen it to apply."));
                                                 render(); },
                                         () -> pinShortcut(slot)}); break;
                         case 6: copySettingsDialog(slot); break;
@@ -1628,8 +1872,8 @@ public class MainActivity extends Activity {
         }
         Ui.dialog(this).setTitle(t("Salin pengaturan ", "Copy settings from ")
                         + Store.displayName(this, from) + t(" ke…", " to…"))
-                .setMessage(t("Ikut tersalin: grup, tag warna, mode desktop, ambang token beserta lewati-otomatisnya, proxy akun, dan daftar giliran proxy termasuk kata sandi proxy. Tidak ikut: nama, avatar, favorit, urutan, dan sesi login.",
-                        "Copied: group, color tag, desktop mode, token threshold with its auto-skip setting, account proxy, and the proxy rotation list including proxy passwords. Not copied: name, avatar, favorite, order, and login session."))
+                .setMessage(t("Ikut tersalin: grup, tag warna, mode desktop, Mode Aman, ambang token beserta lewati-otomatisnya, proxy akun, dan daftar giliran proxy termasuk kata sandi proxy. Tidak ikut: nama, avatar, favorit, urutan, dan sesi login.",
+                        "Copied: group, color tag, desktop mode, Safe Mode, token threshold with its auto-skip setting, account proxy, and the proxy rotation list including proxy passwords. Not copied: name, avatar, favorite, order, and login session."))
                 .setItems(labels, (d, which) -> {
                     int to = targets.get(which);
                     Store.copySlotSettings(this, from, to);
@@ -1755,8 +1999,8 @@ public class MainActivity extends Activity {
     private void renderMonitor() {
         LinearLayout card = Ui.cardView(this);
         card.addView(Ui.text(this, t("Pemakaian & status akun", "Account usage & status"), 17, true));
-        card.addView(Ui.muted(this, t("Pemakaian dibaca dari bagian pemakaian di halaman Muse tiap akun. Bila tidak terbaca atau datanya basi (lebih dari 24 jam), ditampilkan apa adanya. Skor kesehatan 0–100 dari: tertaut, sesi hidup, tab hangat, proxy, dan ambang token; sinyal yang belum dicek tidak dihitung sebagai sehat.",
-                "Usage is read from the Usage part on each account's Muse page. Unreadable or stale data (over 24 hours old) is shown as-is. Health score 0–100 from: linked, live session, warm tab, proxy, and token threshold; unchecked signals do not count as healthy."), 13));
+        card.addView(Ui.muted(this, t("Pemakaian dibaca otomatis untuk semua akun tertaut saat aplikasi dibuka bila datanya basi (lebih dari 30 menit), langsung dari data akun Muse; bila jalur data gagal, cadangan membaca tampilan pemakaian di halaman akun. Sumber dan umur data ditampilkan apa adanya. Skor kesehatan 0–100 dari: tertaut, sesi hidup, tab hangat, proxy, dan ambang token; sinyal yang belum dicek tidak dihitung sebagai sehat.",
+                "Usage is read automatically for all linked accounts when the app opens if the data is stale (over 30 minutes), directly from the Muse account data; if the data path fails, it falls back to reading the usage display on the account page. Source and data age are shown as-is. Health score 0–100 from: linked, live session, warm tab, proxy, and token threshold; unchecked signals do not count as healthy."), 13));
         LinearLayout row = Ui.row(this);
         boolean syncing = usageJobRunning();
         Button syncAll = Ui.button(this, syncing
@@ -1786,13 +2030,10 @@ public class MainActivity extends Activity {
                         requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 61);
                     Store.setSetting(this, "acc_notify", checked ? "1" : "0");
                 }));
-        card.addView(switchRow(t("Sinkron pemakaian otomatis (tab hangat)", "Auto-sync usage (warm tabs)"),
-                "1".equals(Store.setting(this, "usage_auto", "1")), (b, checked) -> {
-                    Store.setSetting(this, "usage_auto", checked ? "1" : "0");
-                    if (checked) maybeAutoSyncUsage();
-                }));
-        card.addView(choiceRow(t("Interval sinkron otomatis", "Auto-sync interval"), new String[][]{
-                {"15", "15 " + t("menit", "min")}, {"30", "30 " + t("menit", "min")}, {"60", "60 " + t("menit", "min")}}, "usage_auto_min", "30"));
+        // v1.1.3 otomatis penuh: tidak ada saklar/interval sinkron
+        // pemakaian (satu pintu otomatis, jangan double).
+        card.addView(Ui.muted(this, t("Sinkron pemakaian otomatis penuh untuk semua akun tertaut (tanpa saklar), per batch sebesar batas tab hangat agar RAM tetap ringan.",
+                "Usage sync is fully automatic for all linked accounts (no switch), in batches up to the warm-tab limit to keep RAM light."), 13));
         content.addView(card);
         View queueCard = queueHealthCard();
         if (queueCard != null) content.addView(queueCard);
@@ -1829,12 +2070,21 @@ public class MainActivity extends Activity {
             JSONObject u = Store.usage(this, slot);
             if (u.length() == 0) {
                 c.addView(Ui.muted(this, t("Pemakaian belum terbaca. Ketuk Baca pemakaian.", "Usage not read yet. Tap Read usage."), 13));
-            } else if (!u.optBoolean("ok", false)) {
-                String det = u.optString("detail", "");
-                c.addView(Ui.muted(this, (det.isEmpty()
-                        ? t("Pemakaian belum terbaca dari halaman akun", "Usage could not be read from the account page")
-                        : det) + " · " + stamp(u.optLong("at", 0)), 13));
             } else {
+                if (!u.optBoolean("ok", false)) {
+                    String det = u.optString("detail", "");
+                    long attemptAt = Math.max(u.optLong("lastAttemptAt", 0),
+                            u.optLong("at", 0));
+                    boolean hasNumbers = u.has("weeklyUsedPct")
+                            || !u.optString("tokensLeft", "").isEmpty();
+                    c.addView(Ui.muted(this, (det.isEmpty()
+                            ? t("Pemakaian belum terbaca dari halaman akun", "Usage could not be read from the account page")
+                            : det) + " · " + stamp(attemptAt)
+                            + (hasNumbers
+                                ? t(" (angka di bawah adalah data terakhir yang terbaca)",
+                                    " (numbers below are the last data read)")
+                                : ""), 13));
+                }
                 String summary = u.optString("summary", "");
                 if (!u.optString("tokensLeft", "").isEmpty())
                     c.addView(Ui.text(this, t("Token ekstra tersisa: ", "Extra tokens left: ") + u.optString("tokensLeft"), 14, true));
@@ -1851,7 +2101,13 @@ public class MainActivity extends Activity {
                 if (!u.optString("weeklyReset", "").isEmpty())
                     c.addView(Ui.muted(this, t("Batas mingguan reset: ", "Weekly limit resets: ") + u.optString("weeklyReset"), 13));
                 if (!summary.isEmpty()) c.addView(Ui.muted(this, summary, 12));
+                String sourceLabel = "data".equals(u.optString("source", ""))
+                        ? t(" · sumber: data akun", " · source: account data")
+                        : "ui".equals(u.optString("source", ""))
+                        ? t(" · sumber: tampilan halaman", " · source: account page")
+                        : "";
                 c.addView(Ui.muted(this, t("Terakhir diperbarui: ", "Last updated: ") + stamp(u.optLong("at", 0))
+                        + sourceLabel
                         + (usageFresh(u) ? "" : t(" · data basi", " · stale data")), 12));
                 int ls = freshLimitState(slot);
                 if (Store.slotLimit(this, slot) > 0) {
@@ -2123,7 +2379,15 @@ public class MainActivity extends Activity {
                 if (isFinishing() || isDestroyed()) return;
                 JSONObject st = Store.json(MainActivity.this, "job_status.json");
                 boolean mine = jobId.equals(st.optString("id", ""));
-                if (mine && "done".equals(st.optString("state", ""))) { render(); return; }
+                if (mine && "done".equals(st.optString("state", ""))) {
+                    boolean wasAuto = jobId.equals(autoUsageJobId);
+                    if (wasAuto) autoUsageJobId = "";
+                    render();
+                    // Batch kuota otomatis berikutnya (akun tertaut
+                    // lain yang masih basi) sesudah batch ini selesai.
+                    if (wasAuto) maybeAutoSyncUsage();
+                    return;
+                }
                 if (++ticks == 400)
                     toast(t("Pekerjaan masih berjalan di latar belakang; status diperbarui saat selesai.",
                             "The job is still running in the background; status updates when it finishes."));
@@ -2632,6 +2896,19 @@ public class MainActivity extends Activity {
                 {"reliable", t("Andal (halaman akun tampil sesaat)", "Reliable (account page shows briefly)")},
                 {"background", t("Latar (bisa gagal di sebagian HP)", "Background (may fail on some phones)")}},
                 "send_mode", "reliable"));
+        // v1.1.3 Enter = baris baru di kolom chat akun (default hidup).
+        sendMode.addView(Ui.muted(this, t(
+                "Enter di kolom chat halaman akun membuat baris baru, bukan mengirim. Kirim tetap lewat tombol kirim. Matikan saklar ini bila Enter ingin kembali seperti bawaan halaman. Berlaku saat halaman akun dibuka atau dimuat ulang.",
+                "Enter in the account page chat field makes a new line instead of sending. Sending stays on the send button. Turn this off to return Enter to the page default. Applies when the account page is opened or reloaded."), 13));
+        sendMode.addView(switchRow(t("Enter = baris baru di kolom chat", "Enter = new line in chat field"),
+                Store.enterNewline(this), (b, checked) -> {
+                    Store.setEnterNewline(this, checked);
+                    toast(checked
+                            ? t("Enter sekarang membuat baris baru di kolom chat akun.",
+                                    "Enter now makes a new line in the account chat field.")
+                            : t("Enter kembali seperti bawaan halaman akun.",
+                                    "Enter is back to the account page default."));
+                }));
         content.addView(sendMode);
 
         LinearLayout keep = Ui.cardView(this);
@@ -2654,6 +2931,7 @@ public class MainActivity extends Activity {
                 "Proxy dan zona waktu diatur per akun di dialog akun saja: ketuk + untuk akun baru, atau tekan lama kartu akun lalu Edit akun. Tidak ada pengaturan proxy global di sini.",
                 "Proxy and timezone are set per account in the account dialog only: tap + for a new account, or long-press an account card and choose Edit account. There is no global proxy setting here."), 13));
         content.addView(proxy);
+        content.addView(webViewStatusCard());
 
         LinearLayout vpn = Ui.cardView(this);
         vpn.addView(Ui.text(this, t("VPN & IP keluar", "VPN & outgoing IP"), 17, true));
@@ -2775,8 +3053,8 @@ public class MainActivity extends Activity {
         bridgeHead.addView(Ui.text(this, "  Muse Talk Bridge", 17, true));
         bridgeCard.addView(bridgeHead);
         bridgeCard.addView(Ui.muted(this, t(
-                "Satu ruangan bersama di proyek Supabase Anda sendiri: anggota, reaksi, balas kutipan, dan sebutan. Kunci anon tersimpan terenkripsi di Keystore dan tidak ikut ekspor; jangan pernah memakai kunci service-role. Batas: satu ruangan, teks saja, tanpa gambar/berkas, refresh berkala.",
-                "One shared room in your own Supabase project: members, reactions, quoted replies, and mentions. The anon key is stored encrypted in the Keystore and never exported; never use a service-role key. Limits: one room, text only, no images/files, periodic refresh."), 13));
+                "Ruangan bersama di proyek Supabase Anda sendiri: multi-ruang dinamis sesudah SQL supabase-talk-bridge.sql dijalankan (sebelum itu satu ruangan lama tetap jalan), anggota, reaksi, balas kutipan, sebutan, pin, dan tugas. Kunci anon tersimpan terenkripsi di Keystore dan tidak ikut ekspor; jangan pernah memakai kunci service-role. Batas: teks saja, tanpa unggah gambar/berkas, refresh berkala.",
+                "Shared rooms in your own Supabase project: dynamic multi-room after running supabase-talk-bridge.sql (until then the old single room keeps working), members, reactions, quoted replies, mentions, pins, and tasks. The anon key is stored encrypted in the Keystore and never exported; never use a service-role key. Limits: text only, no image/file uploads, periodic refresh."), 13));
         String bridgeStatus = Bridge.configured(this)
                 ? t("Terhubung ke ", "Configured for ") + Bridge.baseUrl(this)
                         + " · " + Bridge.displayName(this)
@@ -2886,8 +3164,8 @@ public class MainActivity extends Activity {
         LinearLayout settingsFile = Ui.cardView(this);
         settingsFile.addView(Ui.text(this, t("Ekspor & impor pengaturan", "Export & import settings"), 17, true));
         settingsFile.addView(Ui.muted(this, t(
-                "Berkas JSON berisi pengaturan aplikasi: grup, pustaka prompt, jadwal (jadwal aktif ikut berjalan di perangkat tujuan), catatan akun, tag/favorit/mode desktop/ambang token per akun, serta pilihan tampilan/kirim termasuk mode privasi dan interval backup. Tanpa sesi login, cookie, kata sandi, dan proxy — akun tetap masuk sendiri di perangkat tujuan. Jaga berkas ini bila catatan akun bersifat pribadi.",
-                "The JSON file holds app settings: groups, prompt library, schedules (active schedules will run on the target device), account notes, per-account tag/favorite/desktop mode/token threshold, and display/send choices including privacy mode and backup interval. No login sessions, cookies, passwords, or proxies — accounts still sign in themselves on the target device. Guard this file if account notes are private."), 13));
+                "Berkas JSON berisi pengaturan aplikasi: grup, pustaka prompt, jadwal (jadwal aktif ikut berjalan di perangkat tujuan), catatan akun, tag/favorit/mode desktop/Mode Aman/ambang token per akun, serta pilihan tampilan/kirim termasuk mode privasi dan interval backup. Tanpa sesi login, cookie, kata sandi, dan proxy — akun tetap masuk sendiri di perangkat tujuan. Jaga berkas ini bila catatan akun bersifat pribadi.",
+                "The JSON file holds app settings: groups, prompt library, schedules (active schedules will run on the target device), account notes, per-account tag/favorite/desktop mode/Safe Mode/token threshold, and display/send choices including privacy mode and backup interval. No login sessions, cookies, passwords, or proxies — accounts still sign in themselves on the target device. Guard this file if account notes are private."), 13));
         LinearLayout sfRow = Ui.row(this);
         Button expSettings = Ui.button(this, t("Ekspor pengaturan", "Export settings"), true);
         Ui.setIconText(expSettings, Ui.I_EXPORT, t("Ekspor pengaturan", "Export settings"));
@@ -3137,8 +3415,8 @@ public class MainActivity extends Activity {
                 .append(t(" (", " (")).append(plan.activeSchedules)
                 .append(t(" aktif, akan berjalan di perangkat ini)", " active, will run on this device)"))
                 .append("\n").append(t("Catatan akun: ", "Account notes: ")).append(plan.notes)
-                .append("\n").append(t("Meta akun (tag/favorit/desktop/ambang): ",
-                        "Account meta (tag/favorite/desktop/threshold): ")).append(plan.metaSlots);
+                .append("\n").append(t("Meta akun (tag/favorit/desktop/mode aman/ambang): ",
+                        "Account meta (tag/favorite/desktop/safe mode/threshold): ")).append(plan.metaSlots);
         if (plan.emptyArraysIgnored)
             preview.append("\n\n").append(t(
                     "Daftar kosong di berkas diabaikan; grup/pustaka prompt/jadwal yang ada tidak dihapus.",
@@ -4010,6 +4288,172 @@ public class MainActivity extends Activity {
      * Semua disimpan sebelum Activity slot dibuka, sehingga proxy,
      * timezone, dan cookie berlaku sejak halaman pertama.
      */
+
+    /** URL proxy dari objek {type,host,port,user,pass}; "" bila host/port kosong. */
+    private String proxyUrlOf(JSONObject p) {
+        if (p == null) return "";
+        String host = p.optString("host", "").trim();
+        int port = p.optInt("port", 0);
+        if (host.isEmpty() || port <= 0) return "";
+        StringBuilder u = new StringBuilder(
+                p.optString("type", "http")).append("://");
+        String user = p.optString("user", "");
+        if (!user.isEmpty()) {
+            u.append(urlEncode(user));
+            String pass = p.optString("pass", "");
+            if (!pass.isEmpty()) u.append(":").append(urlEncode(pass));
+            u.append("@");
+        }
+        u.append(host.contains(":") && !host.startsWith("[")
+                ? "[" + host + "]" : host);
+        u.append(":").append(port);
+        return u.toString();
+    }
+    private static String urlEncode(String v) {
+        try {
+            return java.net.URLEncoder.encode(v, "UTF-8").replace("+", "%20");
+        } catch (Exception e) { return v; }
+    }
+
+    /** Label template tanpa kredensial: nama + type://host:port. */
+    private String proxyTemplateLabel(JSONObject o) {
+        String label = o.optString("name", "?") + " \u00b7 "
+                + o.optString("type", "http") + "://" + o.optString("host", "")
+                + ":" + o.optInt("port", 0);
+        if (!o.optString("user", "").isEmpty())
+            label += t(" \u00b7 berlogin", " \u00b7 with login");
+        return label;
+    }
+
+    /** Pilih template -> isi kolom proxy dialog akun (belum tersimpan ke akun). */
+    private void pickProxyTemplate(EditText proxyUrl) {
+        JSONArray templates = Store.proxyTemplates(this);
+        if (templates.length() == 0) {
+            Ui.dialog(this).setTitle(t("Template proxy", "Proxy templates"))
+                    .setMessage(t(
+                            "Belum ada template. Isi kolom proxy lalu ketuk Simpan sbg template.",
+                            "No templates yet. Fill in the proxy field, then tap Save as template."))
+                    .setPositiveButton(t("Tutup", "Close"), null).show();
+            return;
+        }
+        String[] labels = new String[templates.length()];
+        for (int i = 0; i < templates.length(); i++) {
+            JSONObject o = templates.optJSONObject(i);
+            labels[i] = o == null ? "?" : proxyTemplateLabel(o);
+        }
+        Ui.dialog(this).setTitle(t("Pilih template proxy", "Pick a proxy template"))
+                .setItems(labels, (d, which) -> {
+                    JSONObject o = templates.optJSONObject(which);
+                    if (o == null) return;
+                    String url = proxyUrlOf(o);
+                    if (url.isEmpty()) {
+                        toast(t("Template ini tidak lengkap (host/port kosong).",
+                                "This template is incomplete (empty host/port)."));
+                        return;
+                    }
+                    proxyUrl.setText(url);
+                    proxyUrl.setSelection(url.length());
+                    toast(t("Template ", "Template ") + o.optString("name", "")
+                            + t(" dipakai. Proxy akun berubah sesudah dialog ini disimpan.",
+                                    " applied. The account proxy changes after this dialog is saved."));
+                })
+                .setNeutralButton(t("Hapus template\u2026", "Delete a template\u2026"),
+                        (d, w) -> deleteProxyTemplate(proxyUrl))
+                .setNegativeButton(t("Batal", "Cancel"), null).show();
+    }
+
+    /** Hapus template dari dialog akun yang sama (satu pintu). */
+    private void deleteProxyTemplate(EditText proxyUrl) {
+        JSONArray templates = Store.proxyTemplates(this);
+        if (templates.length() == 0) { pickProxyTemplate(proxyUrl); return; }
+        String[] labels = new String[templates.length()];
+        for (int i = 0; i < templates.length(); i++) {
+            JSONObject o = templates.optJSONObject(i);
+            labels[i] = o == null ? "?" : proxyTemplateLabel(o);
+        }
+        Ui.dialog(this).setTitle(t("Hapus template proxy", "Delete a proxy template"))
+                .setItems(labels, (d, which) -> {
+                    JSONObject o = templates.optJSONObject(which);
+                    if (o == null) return;
+                    String name = o.optString("name", "");
+                    android.app.AlertDialog del = Ui.dialog(this)
+                            .setTitle(t("Hapus template ", "Delete template ") + name + "?")
+                            .setMessage(t(
+                                    "Template dan password terenkripsinya dihapus. Proxy akun yang sudah memakai isian ini tidak berubah.",
+                                    "The template and its encrypted password are deleted. Accounts already using this entry are unchanged."))
+                            .setPositiveButton(t("Hapus template", "Delete template"), (d2, w) -> {
+                                boolean ok = Store.proxyTemplateDelete(this,
+                                        o.optString("id", ""));
+                                toast(ok ? t("Template ", "Template ") + name
+                                                + t(" dihapus.", " deleted.")
+                                        : t("Template gagal dihapus.", "Template could not be deleted."));
+                                pickProxyTemplate(proxyUrl);
+                            })
+                            .setNegativeButton(t("Batal", "Cancel"), null).create();
+                    del.show();
+                    Ui.styleDestructive(del);
+                })
+                .setNegativeButton(t("Batal", "Cancel"), null).show();
+    }
+
+    /** Simpan isian proxy dialog saat ini sebagai template bernama. */
+    private void saveProxyTemplate(EditText proxyUrl) {
+        String text = proxyUrl.getText().toString().trim();
+        String[] parsed = text.isEmpty() ? null : Features.parseProxyUrl(text);
+        if (parsed == null) {
+            toast(t("Isi kolom proxy dengan format yang terbaca dulu (http://user:pass@host:port), baru simpan sebagai template.",
+                    "Fill the proxy field in a readable format first (http://user:pass@host:port), then save it as a template."));
+            return;
+        }
+        LinearLayout form = Ui.col(this);
+        form.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 16), 0);
+        EditText nameInput = labeledField(form,
+                t("Nama template", "Template name"),
+                t("mis. VPS US", "e.g. US VPS"), parsed[1]);
+        form.addView(Ui.muted(this, t(
+                "Nama yang sama menggantikan template lama. Password template terenkripsi Keystore, tidak ditulis polos dan tidak ikut ekspor.",
+                "The same name replaces the old template. The template password is Keystore-encrypted, never stored in plain text or exported."), 12));
+        Ui.dialog(this).setTitle(t("Simpan template proxy", "Save proxy template"))
+                .setView(scrollForm(form))
+                .setPositiveButton(t("Simpan template", "Save template"), (d, w) -> {
+                    String name = nameInput.getText().toString().trim();
+                    if (name.isEmpty()) {
+                        toast(t("Nama template kosong, tidak disimpan.",
+                                "Template name is empty; not saved."));
+                        return;
+                    }
+                    try {
+                        JSONObject o = new JSONObject();
+                        o.put("type", parsed[0]);
+                        o.put("host", parsed[1]);
+                        o.put("port", Integer.parseInt(parsed[2]));
+                        o.put("user", parsed[3]);
+                        o.put("pass", parsed[4]);
+                        int r = Store.proxyTemplateSave(this, name, o);
+                        if (r == Store.TPL_SAVED)
+                            toast(t("Template ", "Template ") + name
+                                    + t(" tersimpan.", " saved."));
+                        else if (r == Store.TPL_REPLACED)
+                            toast(t("Template ", "Template ") + name
+                                    + t(" diganti dengan isian baru.", " replaced with the new entry."));
+                        else if (r == Store.TPL_FULL)
+                            toast(t("Template sudah ", "Templates are full (")
+                                    + Store.PROXY_TEMPLATE_MAX
+                                    + t(", hapus satu dulu lewat Template proxy.",
+                                            "); delete one first via Proxy templates."));
+                        else if (r == Store.TPL_SECRET_FAIL)
+                            toast(t("Password gagal dienkripsi Keystore, template tidak disimpan (tidak ditulis polos).",
+                                    "Password could not be Keystore-encrypted; template not saved (never stored in plain text)."));
+                        else
+                            toast(t("Template tidak tersimpan: isian proxy tidak lengkap.",
+                                    "Template not saved: proxy entry is incomplete."));
+                    } catch (Exception e) {
+                        toast(t("Template gagal disimpan.", "Template could not be saved."));
+                    }
+                })
+                .setNegativeButton(t("Batal", "Cancel"), null).show();
+    }
+
     private void accountDialog(int editSlot, boolean edit) {
         int slot = editSlot;
         if (!edit) {
@@ -4023,22 +4467,8 @@ public class MainActivity extends Activity {
         }
         final int target = slot;
         JSONObject currentProxy = edit ? Store.proxyRaw(this, "slot" + target) : new JSONObject();
-        String currentProxyUrl = "";
-        if (currentProxy.optBoolean("enabled", false)
-                && !currentProxy.optString("host", "").isEmpty()) {
-            StringBuilder u = new StringBuilder(
-                    currentProxy.optString("type", "http")).append("://");
-            if (!currentProxy.optString("user", "").isEmpty()) {
-                u.append(currentProxy.optString("user", ""));
-                if (!currentProxy.optString("pass", "").isEmpty())
-                    u.append(":").append(currentProxy.optString("pass", ""));
-                u.append("@");
-            }
-            String h = currentProxy.optString("host", "");
-            u.append(h.contains(":") && !h.startsWith("[") ? "[" + h + "]" : h);
-            u.append(":").append(currentProxy.optInt("port", 0));
-            currentProxyUrl = u.toString();
-        }
+        String currentProxyUrl = currentProxy.optBoolean("enabled", false)
+                ? proxyUrlOf(currentProxy) : "";
         LinearLayout form = Ui.col(this);
         form.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 16), Ui.dp(this, 8));
         EditText name = labeledField(form, t("Nama tampilan (opsional)", "Display name (optional)"),
@@ -4050,6 +4480,26 @@ public class MainActivity extends Activity {
         form.addView(Ui.muted(this, t(
                 "Kosongkan untuk jaringan sistem tanpa proxy. Berlaku sejak halaman pertama akun dibuka.",
                 "Leave empty for the system network without a proxy. Applies from the first page."), 12));
+        // v1.1.3 template proxy bernama: pilih/simpan/hapus dari dialog
+        // ini saja. Memilih template hanya mengisi kolom di atas;
+        // proxy akun berubah sesudah dialog disimpan.
+        LinearLayout tplRow = Ui.row(this);
+        Button tplPick = Ui.button(this, t("Template proxy\u2026", "Proxy templates\u2026"), false);
+        tplPick.setContentDescription(t(
+                "Pilih template proxy tersimpan untuk mengisi kolom proxy, atau hapus template",
+                "Pick a saved proxy template to fill the proxy field, or delete a template"));
+        tplPick.setOnClickListener(v -> pickProxyTemplate(proxyUrl));
+        tplRow.addView(tplPick, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Button tplSave = Ui.button(this,
+                t("Simpan sbg template", "Save as template"), false);
+        tplSave.setContentDescription(t(
+                "Simpan isian proxy saat ini sebagai template bernama; password terenkripsi Keystore",
+                "Save the current proxy entry as a named template; password encrypted in the Keystore"));
+        tplSave.setOnClickListener(v -> saveProxyTemplate(proxyUrl));
+        tplRow.addView(tplSave, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        form.addView(tplRow);
         TextView testResult = Ui.muted(this, "", 13);
         Button test = Ui.button(this, t("Uji dan periksa IP", "Test and check IP"), false);
         test.setOnClickListener(v -> {
@@ -4652,18 +5102,53 @@ public class MainActivity extends Activity {
         return "";
     }
 
+    /** Job baca kuota otomatis sebelumnya masih antre/berjalan? */
+    private boolean autoUsageRunning() {
+        if (autoUsageJobId == null || autoUsageJobId.isEmpty()) return false;
+        JSONObject st = Store.json(this, "job_status.json");
+        if (autoUsageJobId.equals(st.optString("id", ""))
+                && !"done".equals(st.optString("state", ""))
+                && !st.optString("state", "").isEmpty()) return true;
+        if (Store.jobQueued(this, autoUsageJobId)) return true;
+        autoUsageJobId = "";
+        return false;
+    }
+
+    /**
+     * v1.1.3 baca kuota otomatis penuh (tanpa saklar):
+     * SEMUA akun tertaut yang datanya basi/belum ada (percobaan
+     * terakhir >= 30 menit lalu), bukan hanya tab hangat. Dibaca
+     * per batch sebesar cap tab hangat efektif dan berantai sesudah
+     * batch selesai (pollJobStatus), jadi tidak membuka 20 slot
+     * sekaligus; slot yang sudah dicoba sesi ini tidak diulang.
+     */
     private void maybeAutoSyncUsage() {
-        if (!"1".equals(Store.setting(this, "usage_auto", "1"))) return;
-        long intervalMin = 30;
-        try { intervalMin = Long.parseLong(Store.setting(this, "usage_auto_min", "30")); } catch (Exception ignored) {}
-        long last = 0;
-        try { last = Long.parseLong(Store.setting(this, "usage_auto_last", "0")); } catch (Exception ignored) {}
-        if (System.currentTimeMillis() - last < intervalMin * 60_000) return;
-        List<Integer> warm = new ArrayList<>();
-        for (int slot : Store.warmSlots(this)) if (Store.slotUsed(this, slot)) warm.add(slot);
-        if (warm.isEmpty()) return;
-        Store.setSetting(this, "usage_auto_last", String.valueOf(System.currentTimeMillis()));
-        startJob("usage", "", warm);
+        if (!uiUnlocked || autoUsageRunning()) return;
+        long now = System.currentTimeMillis();
+        List<Integer> due = new ArrayList<>();
+        for (int slot : usedSlots()) {
+            if (autoUsageAttempted.contains(slot)) continue;
+            JSONObject u = Store.usage(this, slot);
+            long last = Math.max(u.optLong("at", 0),
+                    u.optLong("lastAttemptAt", 0));
+            if (last <= 0 || now - last >= 30L * 60_000) due.add(slot);
+        }
+        if (due.isEmpty()) return;
+        // Yang belum pernah terbaca / paling basi didahulukan.
+        due.sort((a, b) -> Long.compare(
+                Math.max(Store.usage(this, a).optLong("at", 0),
+                        Store.usage(this, a).optLong("lastAttemptAt", 0)),
+                Math.max(Store.usage(this, b).optLong("at", 0),
+                        Store.usage(this, b).optLong("lastAttemptAt", 0))));
+        int cap = Math.max(1, Store.effectiveWarmCap(this));
+        List<Integer> batch = new ArrayList<>(
+                due.subList(0, Math.min(cap, due.size())));
+        // Senyap (tanpa toast startJob): ini pekerjaan latar otomatis.
+        String id = Jobs.start(this, "usage", "", batch);
+        if (id == null || id.isEmpty()) return; // antrean penuh: coba lagi nanti
+        autoUsageAttempted.addAll(batch);
+        autoUsageJobId = id;
+        pollJobStatus(id);
     }
 
     private void pinShortcut(int slot) {

@@ -141,10 +141,14 @@ public final class Features {
         String s = raw.trim().toLowerCase(Locale.US).replace("token", "").trim();
         if (s.isEmpty()) return -1;
         double mult = 1;
-        if (s.contains("miliar") || s.contains("milyar") || s.contains("billion")
-                || s.endsWith("b")) mult = 1_000_000_000;
-        else if (s.endsWith("jt") || s.contains("juta") || s.contains("million") || s.endsWith("m")) mult = 1_000_000;
-        else if (s.endsWith("rb") || s.contains("ribu") || s.endsWith("k")) mult = 1_000;
+        // Sufiks dua huruf dicek dulu: "750 rb" bukan miliar (b),
+        // "1 jt" bukan juta-satu-huruf yang tertelan akhiran lain.
+        if (s.endsWith("rb") || s.contains("ribu") || s.contains("thousand")
+                || s.endsWith("k")) mult = 1_000;
+        else if (s.endsWith("jt") || s.contains("juta") || s.contains("million")
+                || s.endsWith("m")) mult = 1_000_000;
+        else if (s.contains("miliar") || s.contains("milyar")
+                || s.contains("billion") || s.endsWith("b")) mult = 1_000_000_000;
         Matcher m = Pattern.compile("[0-9][0-9.,]*").matcher(s);
         if (!m.find()) return -1;
         String num = m.group();
@@ -351,6 +355,49 @@ public final class Features {
         if (i < 0 || j < 0 || j >= out.size()) return out;
         out.set(i, out.get(j));
         out.set(j, slot);
+        return out;
+    }
+
+    /**
+     * Skor sisa kuota untuk "pindah ke akun kuota terbanyak" (v1.1.3).
+     * tokensLeft < 0 = ekstra tidak diketahui; weeklyUsedPct < 0 (atau
+     * NaN) = mingguan tidak diketahui. Keduanya tidak diketahui =
+     * NaN (jujur: belum ada data, jangan dipilih).
+     * Ekstra tersisa > 0 adalah sisa konkret, jadi tingkatnya di atas
+     * akun yang hanya diketahui persen mingguannya; di dalam tingkat
+     * ekstra, urutan utama jumlah token dan sisa mingguan hanya
+     * pemutus seri (< 1 token). Ekstra 0 tidak mengalahkan akun
+     * mingguan segar: skornya jatuh ke sisa mingguan (0..100).
+     */
+    public static double quotaScore(long tokensLeft, double weeklyUsedPct) {
+        double weeklyLeft = weeklyUsedPct >= 0
+                ? Math.max(0.0, 100.0 - weeklyUsedPct) : -1;
+        if (tokensLeft > 0)
+            return 1_000_000_000_000.0 + tokensLeft
+                    + (weeklyLeft >= 0 ? weeklyLeft / 1000.0 : 0);
+        if (weeklyLeft >= 0) return weeklyLeft;
+        if (tokensLeft == 0) return 0;
+        return Double.NaN;
+    }
+
+    /**
+     * Urutan tampil akun (v1.1.3): favorit dulu, lalu terakhir dibuka
+     * (activeAt terbesar) di atas. Urutan masukan (urutan manual
+     * tersimpan) dipertahankan sebagai pemutus seri — sort Java stabil.
+     * activeAt hilang/0 = belum pernah dibuka, di belakang yang pernah.
+     */
+    public static List<Integer> favRecentOrder(List<Integer> slots,
+            java.util.Set<Integer> favs,
+            java.util.Map<Integer, Long> activeAt) {
+        List<Integer> out = new ArrayList<>(slots);
+        out.sort((a, b) -> {
+            boolean fa = favs != null && favs.contains(a);
+            boolean fb = favs != null && favs.contains(b);
+            if (fa != fb) return fa ? -1 : 1;
+            long aa = activeAt == null ? 0 : activeAt.getOrDefault(a, 0L);
+            long ab = activeAt == null ? 0 : activeAt.getOrDefault(b, 0L);
+            return Long.compare(ab, aa);
+        });
         return out;
     }
 
@@ -672,7 +719,8 @@ public final class Features {
         String[] exact = {"theme", "lang", "layout", "wallpaper", "privacy_mode", "liquid_glass",
                 "template_vars", "ram_saver", "ram_idle_min", "keepalive",
                 "usage_auto", "usage_auto_min", "acc_notify", "backup_interval",
-                "bc_delay_min", "bc_delay_max", "send_limit_day", "offline_retry_max", "send_mode"};
+                "bc_delay_min", "bc_delay_max", "send_limit_day", "offline_retry_max", "send_mode",
+                "enter_newline"};
         for (String e : exact) if (e.equals(k)) return true;
         String[] prefixes = {"delay_", "jeda_", "quota_", "kuota_", "summary_",
                 "ringkasan_", "threshold_", "ambang_", "daily_", "privacy_"};
@@ -791,6 +839,7 @@ public final class Features {
                 || k.equals("template_vars") || k.equals("ram_saver")
                 || k.equals("keepalive") || k.equals("usage_auto")
                 || k.equals("acc_notify") || k.equals("daily_summary_on")
+                || k.equals("enter_newline")
                 || k.startsWith("privacy_");
         if (boolKey) {
             String norm = v.equals("1") || v.equalsIgnoreCase("true") ? "1"
@@ -1681,10 +1730,10 @@ public final class Features {
         if (hasAny(low, "usage", "penggunaan", "pemakaian", "sisa token", "batas mingguan", "weekly limit")) score++;
         if (hasAny(low, "plan", "paket", "pro", "free", "gratis", "premium")) score++;
         if (Pattern.compile("[0-9]+(?:[.,][0-9]+)?\\s*%").matcher(low).find()) score++;
-        if (hasAny(low, "reset", "mingguan", "weekly")) score++;
+        if (hasAny(low, "reset", "diatur ulang", "mingguan", "weekly")) score++;
         if (hasExtraAnchor(low)) score++;
         if (hasAny(low, "tokens left", "token tersisa", "tersisa", "remaining", "sisa")) score++;
-        if (hasAny(low, "never expires", "tidak kedaluwarsa", "berlaku selamanya", "expires", "kedaluwarsa", "berlaku sampai")) score++;
+        if (hasAny(low, "never expires", "tidak pernah kedaluwarsa", "tidak kedaluwarsa", "berlaku selamanya", "expires", "kedaluwarsa", "berlaku sampai")) score++;
         if (low.contains("token")) score++;
         return score;
     }
@@ -1692,67 +1741,86 @@ public final class Features {
         return hasAny(low, "additional token", "extra token", "bonus token",
                 "token tambahan", "token ekstra", "token bonus", "token kredit",
                 "token cadangan", "saldo token", "saldo kredit", "kuota token tambahan",
-                "kuota tambahan", "kredit token", "additional tokens", "extra tokens");
+                "kuota tambahan", "kredit token", "additional tokens", "extra tokens",
+                "topup token", "token topup", "top-up token", "token top-up");
     }
     private static final String NUM = "([0-9](?:[0-9.,]| (?=[0-9]))*)\\s*(miliar|milyar|billion|juta|million|ribu|thousand|jt|rb|b|m|k)?\\b";
     /** Sisa token ekstra dari teks usage dwibahasa; -1 bila tidak terbaca. */
     public static long extraTokensLeft(String text) {
         if (text == null) return -1;
         String low = text.toLowerCase(Locale.US);
-        // 1) angka dalam kurung / sesudah anchor ekstra
+        // Format baru muse.ai: "Token tambahan\n0% digunakan
+        // (sisa 1 M token)" — sisa dalam kurung / sesudah kata sisa
+        // didahulukan, dan angka persen TIDAK PERNAH dianggap sisa
+        // (0% di atas adalah persen terpakai, bukan sisa 0 token).
         String[] pats = {
-            "(?:additional|extra|bonus)\\s+tokens?[^0-9]{0,40}\\(?\\s*" + NUM + "\\s*(?:tokens?\\s+)?(?:left|remaining|tersisa)?",
-            "(?:token\\s+(?:tambahan|ekstra|bonus|kredit|cadangan)|saldo\\s+(?:token|kredit(?:\\s+token)?)|kuota\\s+(?:token\\s+)?tambahan|kredit\\s+token)[^0-9]{0,40}\\(?\\s*" + NUM,
-            "\\(\\s*" + NUM + "\\s*tokens?\\s+(?:left|remaining)\\)",
+            "\\(\\s*(?:sisa|tersisa|left|remaining)?\\s*:?\\s*" + NUM
+                    + "\\s*(?:tokens?)?\\s*(?:left|remaining|tersisa)?\\s*\\)",
+            "(?:sisa|tersisa)(?:\\s+token)?\\s*:?\\s*" + NUM + "\\s*(?:tokens?)?\\b",
+            "(?:remaining|left)\\s*:?\\s*" + NUM + "\\s*(?:tokens?)?\\b",
+            "(?:additional|extra|bonus)\\s+tokens?[^0-9%]{0,40}\\(?\\s*" + NUM
+                    + "\\s*(?:tokens?\\s+)?(?:left|remaining|tersisa)?",
+            "(?:token\\s+(?:tambahan|ekstra|bonus|kredit|cadangan)|saldo\\s+(?:token|kredit(?:\\s+token)?)|kuota\\s+(?:token\\s+)?tambahan|kredit\\s+token)[^0-9%]{0,40}\\(?\\s*" + NUM,
             NUM + "\\s*(?:tokens?\\s+left|token\\s+tersisa|tersisa)"
         };
         for (String pat : pats) {
             Matcher m = Pattern.compile(pat).matcher(low);
-            if (m.find()) {
-                long v = parseTokens(m.group(1).trim() + (m.group(2) == null ? "" : " " + m.group(2)));
+            while (m.find()) {
+                int after = m.group(2) != null ? m.end(2) : m.end(1);
+                // Angka yang langsung diikuti % adalah persen terpakai.
+                if (low.substring(after).trim().startsWith("%")) continue;
+                long v = parseTokens(m.group(1).trim()
+                        + (m.group(2) == null ? "" : " " + m.group(2)));
                 if (v >= 0) return v;
             }
         }
         return -1;
     }
+    /**
+     * Persen terpakai menurut konteks seksi. Format baru muse.ai
+     * menaruh persen di baris terpisah sesudah kepala seksinya:
+     * "Paket gratis\n5% digunakan\nBatas mingguan diatur ulang
+     * pada 24 Des\nToken tambahan\n0% digunakan (sisa 1 M token)".
+     * Kepala paket/mingguan -> persen berikutnya mingguan; kepala
+     * token tambahan -> persen berikutnya ekstra. Pemisah "/" juga
+     * diperlakukan sebagai batas baris.
+     */
     private static double percentNear(String text, boolean extra) {
         if (text == null) return -1;
-        for (String line : text.split("\n")) {
-            String low = line.toLowerCase(Locale.US);
-            boolean isExtra = hasExtraAnchor(low) || low.contains("tambahan") || low.contains("ekstra");
-            boolean isWeekly = hasAny(low, "weekly", "mingguan", "batas", "limit");
-            if (extra != isExtra && !(extra && !isWeekly && hasAny(low, "% used", "% terpakai", "% dipakai"))) {
-                // persen ekstra boleh di baris sendiri sesudah seksi ekstra; ditangani pemanggil via konteks
-                if (extra) continue;
-                if (isExtra) continue;
-            }
-            if (!extra && !isWeekly) continue;
+        String context = ""; // "weekly" | "extra" dari kepala seksi terakhir
+        for (String line : text.split("[\\n/]")) {
+            String low = line.toLowerCase(Locale.US).trim();
+            if (low.isEmpty()) continue;
+            boolean isExtra = hasExtraAnchor(low);
+            boolean isWeekly = hasAny(low, "weekly", "mingguan", "batas",
+                    "limit", "diatur ulang", "resets", "reset");
+            boolean isPlan = hasAny(low, "paket", "plan", "gratis", "free",
+                    "premium", "pro");
             Matcher m = Pattern.compile("([0-9]+(?:[.,][0-9]+)?)\\s*%").matcher(low);
-            if (m.find()) {
-                try { return Double.parseDouble(m.group(1).replace(",", ".")); }
-                catch (Exception ignored) {}
+            if (!m.find()) {
+                if (isExtra) context = "extra";
+                else if (isWeekly || isPlan) context = "weekly";
+                continue;
             }
+            String kind;
+            if (isExtra) kind = "extra";
+            else if (isWeekly) kind = "weekly";
+            else if (!context.isEmpty()) kind = context;
+            else if (isPlan) kind = "weekly";
+            else if (hasAny(low, "% digunakan", "% used", "% terpakai",
+                    "% dipakai")) kind = "weekly";
+            else continue;
+            if (extra == "extra".equals(kind)) {
+                try { return Double.parseDouble(m.group(1).replace(",", ".")); }
+                catch (Exception ignored) { return -1; }
+            }
+            context = kind; // persen seksi lain: konteks berpindah
         }
         return -1;
     }
-    /** Persen terpakai token ekstra (baris ekstra / persen sesudah anchor ekstra). */
+    /** Persen terpakai token ekstra (konteks seksi token tambahan). */
     public static double extraUsedPercent(String text) {
-        if (text == null) return -1;
-        double v = percentNear(text, true);
-        if (v >= 0) return v;
-        String low = text.toLowerCase(Locale.US);
-        int idx = -1;
-        for (String a : new String[]{"additional", "extra token", "token tambahan", "token ekstra", "saldo"}) {
-            int i = low.indexOf(a); if (i >= 0 && (idx < 0 || i < idx)) idx = i;
-        }
-        if (idx < 0) return -1;
-        Matcher m = Pattern.compile("([0-9]+(?:[.,][0-9]+)?)\\s*%\\s*(?:used|terpakai|dipakai)?")
-                .matcher(low.substring(idx));
-        if (m.find()) {
-            try { return Double.parseDouble(m.group(1).replace(",", ".")); }
-            catch (Exception ignored) {}
-        }
-        return -1;
+        return percentNear(text, true);
     }
     public static double weeklyUsedPercent(String text) { return percentNear(text, false); }
 

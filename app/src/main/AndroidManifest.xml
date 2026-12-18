@@ -32,6 +32,18 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- v1.1.3 Bagikan dari aplikasi lain: teks/gambar -> pilih akun
+             tujuan -> masuk kolom chat akun itu (tidak auto-kirim).
+             Gerbang PIN tetap berlaku di ShareActivity. -->
+        <activity android:name=".ShareActivity" android:exported="true" android:label="@string/label_share"
+            android:launchMode="singleTop" android:windowSoftInputMode="adjustResize" android:theme="@style/SubTheme">
+            <intent-filter android:label="@string/label_share">
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+                <data android:mimeType="image/*" />
+            </intent-filter>
+        </activity>
         <activity android:name=".BroadcastActivity" android:exported="false" android:label="@string/label_broadcast" android:windowSoftInputMode="adjustResize" android:theme="@style/SubTheme" />
         <activity android:name=".TalkActivity" android:exported="false" android:label="@string/label_talk" android:windowSoftInputMode="adjustResize" android:theme="@style/SubTheme" />
         <activity android:name=".BridgeActivity" android:exported="false" android:label="Muse Talk Bridge" android:windowSoftInputMode="adjustResize" android:theme="@style/SubTheme" />

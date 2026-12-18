@@ -20,6 +20,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.provider.MediaStore;
 import android.util.Base64;
+import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.CookieManager;
 import android.webkit.HttpAuthHandler;
@@ -33,6 +34,7 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.Toast;
 import androidx.webkit.ProxyConfig;
@@ -123,6 +125,12 @@ public abstract class BaseAccountActivity extends Activity {
     private boolean loadHomePending = false;
     private String appliedProxySig = null; // tanda tangan proxy terpasang
     private boolean proxyBlocked = false;  // proxy aktif tapi gagal dipasang
+    // v1.1.3: bridge proxy lokal (ProxyBridge) bila upstream berpassword;
+    // WebView memakai 127.0.0.1:port bridge tanpa login.
+    private ProxyBridge proxyBridge = null;
+    private String proxyBridgeSig = null; // konfigurasi bridge yang berjalan
+    private final java.util.concurrent.atomic.AtomicLong lastBridgeFailEventAt =
+            new java.util.concurrent.atomic.AtomicLong(0);
     private boolean importPending = false; // impor cookie menunggu proxy siap
     private boolean importingCookies = false;
     private boolean hiddenJob = false;
@@ -162,6 +170,9 @@ public abstract class BaseAccountActivity extends Activity {
     private boolean jobAttachDone = false;
     private long jobDeadline = 0;
     private int usageTick = 0;
+    // v1.1.3: fase data (Server Action RSC) sebelum cadangan klik UI.
+    private int usageDataTick = 0;
+    private boolean usageDataDone = false;
     private boolean selectorProbed = false; // v1.7.0: probe selector sekali per job usage
     private final StringBuilder probeLog = new StringBuilder();
     // v1.9.8: watchdog fase berbasis waktu + diagnostik tahap +
@@ -209,6 +220,21 @@ public abstract class BaseAccountActivity extends Activity {
     private Runnable heartbeatTick;
     private Runnable watchTick;
     private Runnable linkTick; // v1.9.6: probe tertaut berkala tanpa bridge
+    // v1.1.3 pindah akun cepat: strip avatar+nama di bawah halaman akun.
+    private HorizontalScrollView quickSwitchScroll;
+    private LinearLayout quickSwitchRow;
+    // v1.1.3 Bagikan dari aplikasi lain: teks/gambar menunggu kolom
+    // chat siap, masuk TANPA dikirim (pengguna mengirim sendiri).
+    private String shareText = "";
+    private String shareAttach = "";
+    private String shareToken = "";
+    private int sharePhase = 0; // 0 idle, 1 tunggu komposer, 2 lampiran, 3 teks
+    private int shareAttempts = 0;
+    private int shareAttachAttempts = 0;
+    private boolean shareAttachOk = false;
+    private boolean shareTextOk = false;
+    private boolean shareLoginToasted = false;
+    private boolean shareTickPending = false;
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
@@ -308,6 +334,18 @@ public abstract class BaseAccountActivity extends Activity {
         stack.addView(jobOverlay, olp);
         root.addView(stack, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        // v1.1.3 pindah akun cepat: strip akun tertaut di bawah halaman
+        // akun; ketuk = langsung pindah slot (tab ini tetap hangat).
+        // Sembunyi bila akun tertaut <2 atau job sedang berjalan.
+        quickSwitchRow = Ui.row(this);
+        quickSwitchRow.setPadding(Ui.dp(this, 12), Ui.dp(this, 6),
+                Ui.dp(this, 12), Ui.dp(this, 8));
+        quickSwitchScroll = new HorizontalScrollView(this);
+        quickSwitchScroll.setHorizontalScrollBarEnabled(false);
+        quickSwitchScroll.addView(quickSwitchRow);
+        root.addView(quickSwitchScroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        refreshQuickSwitch();
         setContentView(root);
         Ui.applyFonts(root); // Inter ke teks yang dibangun langsung
         setTitle(Store.displayName(this, slot));
@@ -462,7 +500,15 @@ public abstract class BaseAccountActivity extends Activity {
         if (intent.getBooleanExtra("reply_recovery", false)
                 && !jobMode.isEmpty()) return;
         String mode = intent.getStringExtra("job_mode");
-        if (mode == null) { hiddenJob = false; return; }
+        if (mode == null) {
+            hiddenJob = false;
+            // v1.1.3 Bagikan: antrekan teks/gambar untuk kolom chat
+            // slot ini (tanpa auto-kirim); tick yang menunggu halaman
+            // siap, PIN terbuka, dan job lain selesai.
+            queueShare(intent.getStringExtra("share_text"),
+                    intent.getStringExtra("share_attach"));
+            return;
+        }
         startJob(mode, intent.getStringExtra("job_message"),
                 intent.getStringExtra("job_id"), intent.getStringExtra("job_attach"),
                 intent.getBooleanExtra("job_want_reply", false), false,
@@ -546,7 +592,8 @@ public abstract class BaseAccountActivity extends Activity {
         baselineReply = ""; replyCandidate = ""; replyStablePolls = 0;
         replyPhaseStart = 0; replyFirstTextAt = 0; replyStableLogged = false;
         replyRecoveryStep = 0; replyRecoveryForeground = false;
-        usageTick = 0; selectorProbed = false;
+        usageTick = 0; usageDataTick = 0; usageDataDone = false;
+        selectorProbed = false;
         jobAttach = attach == null ? "" : attach;
         jobWantReply = wantReply;
         jobAttachDone = false;
@@ -654,6 +701,33 @@ public abstract class BaseAccountActivity extends Activity {
         });
     }
 
+    /** Matikan bridge lokal + koneksinya (slot tutup/proxy berubah/mati). */
+    private void stopProxyBridge() {
+        ProxyBridge b = proxyBridge;
+        proxyBridge = null;
+        proxyBridgeSig = null;
+        if (b != null) b.stop();
+    }
+
+    /**
+     * Kegagalan bridge/upstream dari thread koneksi: catat jujur di log
+     * slot (maks sekali per menit), hanya kategori — tidak pernah
+     * kredensial/host upstream. Halaman menerima 502 dari bridge,
+     * tidak dimuat direct.
+     */
+    private void onProxyBridgeFailure(String category) {
+        long now = System.currentTimeMillis();
+        long last = lastBridgeFailEventAt.get();
+        if (now - last < 60_000) return;
+        if (!lastBridgeFailEventAt.compareAndSet(last, now)) return;
+        Store.slotEvent(this, slot(), "proxy_fail",
+                Store.t(this, "bridge proxy lokal: upstream gagal (",
+                        "local proxy bridge: upstream failed (")
+                        + category
+                        + Store.t(this, "); halaman tidak dimuat langsung",
+                                "); page was not loaded directly"));
+    }
+
     /**
      * Pasang override proxy proses ini. v1.1.0: fail-closed default —
      * addDirect hanya bila pengguna eksplisit mengaktifkan fallback
@@ -661,6 +735,12 @@ public abstract class BaseAccountActivity extends Activity {
      * onCreate, onNewIntent, onResume; bila konfigurasi berubah dan
      * halaman sudah termuat, halaman dimuat ulang sesudah override baru
      * terpasang. Job berjalan tidak diganggu (pemanggil memeriksa).
+     *
+     * v1.1.3: upstream berusername (HTTP/SOCKS5) tidak lagi diarahkan
+     * langsung ke WebView (WebView tidak bisa login proxy), melainkan
+     * lewat ProxyBridge lokal 127.0.0.1 port acak yang menyuntikkan
+     * kredensial. Tanpa username perilaku lama tetap: langsung upstream.
+     * Bridge gagal dimulai = fail-closed seperti proxy gagal dipasang.
      */
     private void applyProxy() {
         try {
@@ -670,9 +750,16 @@ public abstract class BaseAccountActivity extends Activity {
             JSONObject p = Store.proxy(this, slot());
             String sig = key + "|" + p.toString().hashCode() + "|"
                     + Store.setting(this, "proxy_fallback_" + key, "0");
-            if (sig.equals(appliedProxySig) && proxyReady && !proxyBlocked) return;
+            final boolean needBridge = p.optBoolean("enabled", false)
+                    && !p.optString("user", "").isEmpty();
+            // Konfigurasi sama tapi bridge mati (mis. accept gagal):
+            // jangan diam — pasang ulang di bawah.
+            if (sig.equals(appliedProxySig) && proxyReady && !proxyBlocked
+                    && (!needBridge || (proxyBridge != null && proxyBridge.isRunning())))
+                return;
             boolean pageLoaded = web != null && web.getUrl() != null;
             if (!p.optBoolean("enabled", false)) {
+                stopProxyBridge(); // proxy dinonaktifkan: bridge ikut mati
                 appliedProxySig = sig;
                 if (WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE))
                     ProxyController.getInstance().clearProxyOverride(
@@ -684,6 +771,7 @@ public abstract class BaseAccountActivity extends Activity {
                 return;
             }
             if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+                stopProxyBridge();
                 appliedProxySig = sig;
                 proxyFailClosed("proxy aktif tetapi WebView perangkat tidak mendukung override proxy",
                         "proxy is on but this device WebView does not support proxy override");
@@ -691,16 +779,55 @@ public abstract class BaseAccountActivity extends Activity {
             }
             String host = p.optString("host", "").trim();
             int port = p.optInt("port", 0);
-            if (host.isEmpty() || port <= 0) {
+            if (host.isEmpty() || port <= 0 || port > 65535) {
+                stopProxyBridge();
                 appliedProxySig = sig;
                 proxyFailClosed("proxy aktif tetapi host/port belum valid",
                         "proxy is on but host/port is not valid");
                 return;
             }
-            String type = p.optString("type", "http");
-            String ruleHost = host.contains(":") && !host.startsWith("[")
-                    ? "[" + host + "]" : host; // IPv6 wajib kurung siku
-            String rule = type + "://" + ruleHost + ":" + port;
+            String type = p.optString("type", "http").trim()
+                    .toLowerCase(Locale.US);
+            String rule;
+            if (needBridge) {
+                if (!"http".equals(type) && !"socks5".equals(type)
+                        && !"socks".equals(type)) {
+                    stopProxyBridge();
+                    appliedProxySig = sig;
+                    proxyFailClosed("tipe proxy berpassword ini tidak didukung bridge lokal",
+                            "this password proxy type is not supported by the local bridge");
+                    return;
+                }
+                String bridgeSig = key + "|" + type + "|" + host + "|" + port
+                        + "|" + p.optString("user", "")
+                        + "|" + p.optString("pass", "").hashCode();
+                if (proxyBridge == null || !proxyBridge.isRunning()
+                        || !bridgeSig.equals(proxyBridgeSig)) {
+                    stopProxyBridge(); // proxy diganti: bridge lama mati dulu
+                    ProxyBridge bridge = new ProxyBridge(type, host, port,
+                            p.optString("user", ""), p.optString("pass", ""),
+                            this::onProxyBridgeFailure);
+                    try {
+                        bridge.start(); // bind 127.0.0.1 port acak, cepat
+                    } catch (Exception e) {
+                        bridge.stop();
+                        appliedProxySig = sig;
+                        proxyFailClosed("bridge proxy lokal gagal dimulai: "
+                                        + e.getClass().getSimpleName(),
+                                "local proxy bridge failed to start: "
+                                        + e.getClass().getSimpleName());
+                        return;
+                    }
+                    proxyBridge = bridge;
+                    proxyBridgeSig = bridgeSig;
+                }
+                rule = "http://127.0.0.1:" + proxyBridge.localPort();
+            } else {
+                stopProxyBridge(); // tanpa kredensial: langsung upstream
+                String ruleHost = host.contains(":") && !host.startsWith("[")
+                        ? "[" + host + "]" : host; // IPv6 wajib kurung siku
+                rule = type + "://" + ruleHost + ":" + port;
+            }
             boolean allowDirect = p.optBoolean("allowDirectFallback", false)
                     || "1".equals(Store.setting(this, "proxy_fallback_" + key, "0"));
             ProxyConfig.Builder b = new ProxyConfig.Builder().addProxyRule(rule);
@@ -712,12 +839,16 @@ public abstract class BaseAccountActivity extends Activity {
                     (Executor) Runnable::run, () -> {
                         markProxyReady();
                         Store.slotEvent(this, slot(), "proxy_ok",
-                                Store.t(this, "proxy terpasang sebelum halaman dimuat",
-                                        "proxy applied before page load"));
+                                needBridge
+                                        ? Store.t(this, "proxy berpassword terpasang lewat bridge lokal sebelum halaman dimuat",
+                                                "password proxy applied via local bridge before page load")
+                                        : Store.t(this, "proxy terpasang sebelum halaman dimuat",
+                                                "proxy applied before page load"));
                         if (changed && pageLoaded && jobMode.isEmpty())
                             ui.post(() -> web.loadUrl(Store.HOME_URL));
                     });
         } catch (Exception e) {
+            stopProxyBridge(); // jangan tinggalkan bridge tanpa override
             proxyFailClosed("gagal memasang proxy: " + e.getClass().getSimpleName(),
                     "could not apply proxy: " + e.getClass().getSimpleName());
         }
@@ -818,6 +949,7 @@ public abstract class BaseAccountActivity extends Activity {
             }
             setTitle(Store.displayName(this, slot()));
             updateOriginLabel(web == null ? null : web.getUrl());
+            refreshQuickSwitch(); // nama/status tertaut bisa berubah
         });
     }
 
@@ -1181,7 +1313,13 @@ public abstract class BaseAccountActivity extends Activity {
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         s.setOffscreenPreRaster(true);
         s.setSafeBrowsingEnabled(true);
-        s.setUserAgentString(ua());
+        // v1.1.3 Mode Aman per slot: layer software + UA WebView asli
+        // (setUserAgentString kustom TIDAK dipanggil sama sekali).
+        // Dibaca di sini saja, jadi mengubahnya berlaku sesudah tab
+        // akun ditutup lalu dibuka lagi (WebView dibuat ulang).
+        boolean safeMode = Store.slotSafeMode(this, slot());
+        if (safeMode) w.setLayerType(View.LAYER_TYPE_SOFTWARE, null);
+        else s.setUserAgentString(ua());
         s.setUseWideViewPort(Store.slotDesktop(this, slot()));
         s.setLoadWithOverviewMode(Store.slotDesktop(this, slot()));
         s.setSupportMultipleWindows(true);
@@ -1308,6 +1446,10 @@ public abstract class BaseAccountActivity extends Activity {
                 applyTimezoneOverride(v, url);
                 if (!isMuseUrl(url)) return; // probe/hook hanya di halaman Muse
                 v.evaluateJavascript(Js.BLOB_HOOK, null);
+                // v1.1.3 Enter = baris baru: suntik ulang tiap navigasi
+                // selesai (dokumen baru = listener lama hilang).
+                v.evaluateJavascript(Js.enterNewline(Store.enterNewline(BaseAccountActivity.this)), null);
+                if (sharePhase == 1) scheduleShareTick(400);
                 ui.postDelayed(() -> { if (web != null && isMuseUrl(web.getUrl())) web.evaluateJavascript(Js.AVATAR_PROBE, null); }, 2500);
                 // A14: probe login segera sesudah muat agar used hanya dari bukti login.
                 // v1.9.6: probe tertaut tanpa bridge berurutan, karena SPA
@@ -1528,6 +1670,7 @@ public abstract class BaseAccountActivity extends Activity {
         linkTick = null;
     }
     private void closeWarm() {
+        stopProxyBridge(); // slot ditutup: bridge lokal ikut mati
         stopLoops();
         SlotKeepAliveBase.stopFor(this, slot());
         Store.clearWarm(this, slot());
@@ -2154,6 +2297,9 @@ public abstract class BaseAccountActivity extends Activity {
         return box;
     }
     private void updateJobOverlay() {
+        // v1.1.3: strip pindah akun ikut keadaan job (sembunyi selama
+        // job berjalan agar tidak mengganggu; muncul lagi sesudahnya).
+        refreshQuickSwitch();
         if (jobOverlay == null) return;
         boolean show = jobReliable && !jobMode.isEmpty();
         if (!show) { jobOverlay.setVisibility(android.view.View.GONE); return; }
@@ -2350,6 +2496,28 @@ public abstract class BaseAccountActivity extends Activity {
                 scheduleJobTick(6000);
                 break;
             case "usage":
+                // Jalur data dulu (tanpa klik UI): luncurkan fetch
+                // Server Action sekali, lalu poll hasilnya. Gagal/
+                // timeout -> jatuh ke probe klik UI lama di bawah.
+                if (!usageDataDone) {
+                    if (usageDataTick == 0 && !isMuseUrl(web.getUrl())) {
+                        // Halaman belum sampai muse.ai: tunggu, jangan
+                        // bakar kesempatan jalur data di halaman asing.
+                        scheduleJobTick(1500); break;
+                    }
+                    usageDataTick++;
+                    if (usageDataTick == 1) {
+                        diag("usage-data mulai");
+                        evalJob(Js.usageData(jobToken,
+                                Store.setting(this, "usage_action_id", "")));
+                    } else if (usageDataTick > 8) {
+                        usageDataDone = true;
+                        diag("usage-data timeout, cadangan UI");
+                    } else {
+                        evalJob(Js.usageDataPoll(jobToken));
+                    }
+                    if (!usageDataDone) { scheduleJobTick(1500); break; }
+                }
                 if (usageTick == 0) probeSelectorHealth();
                 usageTick++;
                 evalJob(Js.usageStep(usageTick, jobToken));
@@ -2519,12 +2687,111 @@ public abstract class BaseAccountActivity extends Activity {
         return false;
     }
 
+    /** "24 Des 2026 07.00" dari resetsAt ISO/epoch; mentah bila tak terparse. */
+    private String formatWeeklyReset(String raw) {
+        if (raw == null || raw.trim().isEmpty()) return "";
+        String s = raw.trim();
+        try {
+            long ms;
+            if (s.matches("[0-9]{10,13}")) {
+                ms = Long.parseLong(s);
+                if (s.length() == 10) ms *= 1000L;
+            } else {
+                ms = java.time.Instant.parse(s).toEpochMilli();
+            }
+            boolean en = Store.en(this);
+            SimpleDateFormat f = new SimpleDateFormat(
+                    en ? "d MMM yyyy HH:mm" : "d MMM yyyy HH.mm",
+                    en ? Locale.US : new Locale("id", "ID"));
+            return f.format(new Date(ms));
+        } catch (Exception e) {
+            return s.length() > 48 ? s.substring(0, 48) : s;
+        }
+    }
+    private static String pctText(double pct) {
+        String s = String.format(Locale.US, "%.1f", pct);
+        return s.endsWith(".0") ? s.substring(0, s.length() - 2) : s;
+    }
+
+    /**
+     * Hasil jalur data kuota: simpan format usage yang sama seperti
+     * jalur UI + source="data", cache action id yang berhasil.
+     * Gagal -> tandai selesai agar tick berikutnya memakai cadangan
+     * klik UI (usageStep). Sukses telat (sesudah timeout fase data,
+     * selagi cadangan UI berjalan) tetap diterima.
+     */
+    private void handleUsageData(JSONObject o) {
+        if (!o.optBoolean("ok", false)) {
+            if (!usageDataDone) {
+                usageDataDone = true;
+                diag("usage-data gagal " + o.optString("reason", "?")
+                        + ", cadangan UI");
+            }
+            return;
+        }
+        try {
+            JSONObject u = new JSONObject();
+            u.put("ok", true);
+            u.put("source", "data");
+            u.put("at", System.currentTimeMillis());
+            double weekly = o.optDouble("weeklyUsedPct", -1);
+            if (weekly >= 0) u.put("weeklyUsedPct",
+                    Math.max(0, Math.min(100, weekly)));
+            String reset = formatWeeklyReset(o.optString("resetsAt", ""));
+            if (!reset.isEmpty()) u.put("weeklyReset", reset);
+            long balance = o.has("topupBalance")
+                    ? Math.round(o.optDouble("topupBalance", -1)) : -1;
+            double total = o.optDouble("topupTotal", -1);
+            if (balance >= 0) {
+                u.put("tokensLeft", Features.formatTokens(balance, Store.en(this)));
+                u.put("tokensLeftRaw", balance);
+                if (total > 0) {
+                    u.put("extraUsedPct", Math.max(0, Math.min(100,
+                            (1.0 - balance / total) * 100.0)));
+                    u.put("tokensTotalRaw", Math.round(total));
+                }
+            }
+            String plan = o.optString("plan", "").trim();
+            if (!plan.isEmpty() && plan.length() <= 40) u.put("plan", plan);
+            if (!u.has("weeklyUsedPct") && !u.has("tokensLeft")) {
+                usageDataDone = true;
+                diag("usage-data kosong, cadangan UI");
+                return;
+            }
+            StringBuilder sb = new StringBuilder();
+            if (u.has("weeklyUsedPct")) sb.append(Store.t(this,
+                    "Batas mingguan terpakai: ", "Weekly limit used: "))
+                    .append(pctText(u.optDouble("weeklyUsedPct"))).append("%\n");
+            if (!reset.isEmpty()) sb.append(Store.t(this,
+                    "Batas mingguan reset: ", "Weekly limit resets: "))
+                    .append(reset).append("\n");
+            if (balance >= 0) sb.append(Store.t(this,
+                    "Token ekstra tersisa: ", "Extra tokens left: "))
+                    .append(u.optString("tokensLeft")).append("\n");
+            u.put("summary", sb.toString().trim());
+            String actionId = o.optString("actionId", "");
+            if (actionId.matches("[A-Fa-f0-9]{32,64}"))
+                Store.setSetting(this, "usage_action_id", actionId);
+            diag("usage-data ok");
+            Store.saveUsage(this, slot(), u);
+            finishJob(true, "usage-ok", "");
+        } catch (Exception e) {
+            usageDataDone = true;
+            diag("usage-data simpan gagal, cadangan UI");
+        }
+    }
+
     private void handleJobEvent(String json) {
         try {
             JSONObject o = new JSONObject(json);
             // v1.7.0: event probe selector berjalan di luar job.
             if (o.optString("job", "").startsWith("selector:")) {
                 handleSelectorEvent(o);
+                return;
+            }
+            // v1.1.3: event Bagikan berjalan di luar job kirim.
+            if (o.optString("job", "").startsWith("share:")) {
+                handleShareEvent(o);
                 return;
             }
             if (jobMode.isEmpty()) return;
@@ -2564,6 +2831,10 @@ public abstract class BaseAccountActivity extends Activity {
                     finishJob(!ip.isEmpty(), ip.isEmpty() ? o.optString("err", "gagal") : ip, ip);
                     break;
                 }
+                case "usage-data": {
+                    handleUsageData(o);
+                    break;
+                }
                 case "usage": {
                     String text = o.optString("text", "");
                     JSONObject parsed = UsageParser.parse(text);
@@ -2579,8 +2850,17 @@ public abstract class BaseAccountActivity extends Activity {
                         Store.saveUsage(this, slot(), parsed);
                         finishJob(true, "usage-ok", "");
                     } else if (usageTick >= 14) {
-                        JSONObject fail = new JSONObject();
-                        fail.put("ok", false); fail.put("at", System.currentTimeMillis());
+                        // Angka lama yang pernah terbaca dipertahankan
+                        // (ditandai ok=false + waktu percobaan terakhir)
+                        // agar kartu akun tidak kembali "belum terbaca";
+                        // "at" tetap waktu data lama itu, bukan percobaan.
+                        JSONObject prev = Store.usage(this, slot());
+                        JSONObject fail = prev.length() > 0
+                                ? new JSONObject(prev.toString()) : new JSONObject();
+                        fail.put("ok", false);
+                        fail.put("lastAttemptAt", System.currentTimeMillis());
+                        if (fail.optLong("at", 0) <= 0)
+                            fail.put("at", System.currentTimeMillis());
                         boolean readUnparsed = parsed != null
                                 && "usage-terbaca-tidak-terparse".equals(parsed.optString("detail", ""));
                         fail.put("detail", readUnparsed
@@ -2588,7 +2868,9 @@ public abstract class BaseAccountActivity extends Activity {
                                         "Usage section read but numbers could not be parsed")
                                 : Store.t(this, "seksi pemakaian tidak ditemukan",
                                         "Usage section not found"));
-                        if (parsed != null) fail.put("summary", parsed.optString("summary", ""));
+                        if (parsed != null && !parsed.optString("summary", "").isEmpty()
+                                && fail.optString("summary", "").isEmpty())
+                            fail.put("summary", parsed.optString("summary", ""));
                         Store.saveUsage(this, slot(), fail);
                         finishJob(false, readUnparsed ? "usage-terbaca-tidak-terparse"
                                 : "usage-tidak-terbaca", "");
@@ -2753,6 +3035,285 @@ public abstract class BaseAccountActivity extends Activity {
         }
     }
 
+    // ---------- v1.1.3 pindah akun cepat (panel bawah halaman akun) ----------
+    /**
+     * Strip avatar+nama akun tertaut di bawah halaman akun; ketuk
+     * langsung pindah ke slot itu (intent from_app, sama seperti buka
+     * dari layar utama) tanpa menutup tab ini. Akun aktif ditandai
+     * (latar aksen + "akun aktif" untuk TalkBack) dan tidak bisa
+     * diketuk. Sembunyi bila akun tertaut <2 atau job berjalan,
+     * agar tidak mengganggu pengiriman/pembacaan balasan.
+     */
+    private void refreshQuickSwitch() {
+        if (quickSwitchScroll == null || quickSwitchRow == null) return;
+        java.util.List<Integer> linked = Store.orderedUsedSlots(this);
+        if (!jobMode.isEmpty() || linked.size() < 2) {
+            quickSwitchScroll.setVisibility(View.GONE);
+            return;
+        }
+        quickSwitchScroll.setVisibility(View.VISIBLE);
+        quickSwitchRow.removeAllViews();
+        for (int target : linked) {
+            boolean active = target == slot();
+            LinearLayout chip = Ui.row(this);
+            chip.setMinimumHeight(Ui.dp(this, 48));
+            chip.setPadding(Ui.dp(this, 8), Ui.dp(this, 6),
+                    Ui.dp(this, 12), Ui.dp(this, 6));
+            chip.setBackground(active
+                    ? Ui.rounded(Ui.ACCENT, Ui.R_PILL, this)
+                    : Ui.glass(this, Ui.R_PILL));
+            chip.setSelected(active);
+            chip.setContentDescription(Store.displayName(this, target)
+                    + (active
+                            ? Store.t(this, ", akun aktif", ", active account")
+                            : Store.t(this, ", pindah ke akun ini", ", switch to this account")));
+            chip.addView(Ui.avatar(this, target, 32));
+            android.widget.TextView name = Ui.text(this,
+                    Store.displayName(this, target), 13, active);
+            name.setSingleLine(true);
+            name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            name.setMaxWidth(Ui.dp(this, 110));
+            name.setPadding(Ui.dp(this, 8), 0, 0, 0);
+            if (active) name.setTextColor(android.graphics.Color.WHITE);
+            chip.addView(name);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.setMargins(0, 0, Ui.dp(this, 8), 0);
+            chip.setLayoutParams(lp);
+            if (!active) {
+                chip.setClickable(true);
+                chip.setFocusable(true);
+                Ui.pressFeedback(chip);
+                chip.setOnClickListener(v -> {
+                    if (!jobMode.isEmpty()) return; // jangan ganggu job
+                    Intent i = new Intent(this, Store.accClass(target));
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    i.putExtra("from_app", true);
+                    startActivity(i);
+                });
+            }
+            quickSwitchRow.addView(chip);
+        }
+        Ui.applyFonts(quickSwitchRow);
+    }
+
+    // ---------- v1.1.3 Bagikan dari aplikasi lain ----------
+    /**
+     * Antrekan teks/gambar bagikan untuk kolom chat slot ini. Tidak
+     * pernah auto-kirim: teks ditambahkan ke kolom chat (draft yang
+     * ada dipertahankan), gambar dilampirkan, pengguna mengirim
+     * sendiri. Bagikan kedua selagi yang pertama menunggu digabung.
+     */
+    private void queueShare(String text, String attach) {
+        String cleanText = text == null ? "" : text.trim();
+        String cleanAttach = attach == null ? "" : attach.trim();
+        if (cleanText.isEmpty() && cleanAttach.isEmpty()) return;
+        if (sharePhase != 0) {
+            if (!cleanText.isEmpty())
+                shareText = shareText.isEmpty() ? cleanText
+                        : shareText + "\n" + cleanText;
+            if (!cleanAttach.isEmpty() && shareAttach.isEmpty())
+                shareAttach = cleanAttach;
+            scheduleShareTick(400);
+            return;
+        }
+        shareText = cleanText;
+        shareAttach = cleanAttach;
+        shareToken = "share:" + slot() + ":" + System.currentTimeMillis();
+        sharePhase = 1;
+        shareAttempts = 0;
+        shareAttachAttempts = 0;
+        shareAttachOk = false;
+        shareTextOk = false;
+        shareLoginToasted = false;
+        scheduleShareTick(600);
+    }
+
+    private void scheduleShareTick(long delayMs) {
+        if (shareTickPending || sharePhase == 0) return;
+        shareTickPending = true;
+        String tok = shareToken;
+        ui.postDelayed(() -> {
+            shareTickPending = false;
+            if (tok.equals(shareToken)) shareTick();
+        }, delayMs);
+    }
+
+    private void shareTick() {
+        if (sharePhase != 1) return;
+        // Tunggu PIN terbuka / job lain selesai tanpa membakar batas:
+        // dua keadaan itu memang harus didahulukan.
+        if (pinDialogPending || !jobMode.isEmpty()) {
+            scheduleShareTick(1500);
+            return;
+        }
+        if (web == null || !pageReady || !isMuseUrl(web.getUrl())) {
+            if (++shareAttempts > 100) {
+                failShare(Store.t(this,
+                        "Bagikan belum bisa dimasukkan: halaman akun belum siap. Buka akunnya, lalu bagikan lagi.",
+                        "Share could not be inserted yet: the account page is not ready. Open the account, then share again."));
+                return;
+            }
+            scheduleShareTick(1500);
+            return;
+        }
+        evalJob(Js.bcDetect(shareToken));
+    }
+
+    private void handleShareEvent(JSONObject o) {
+        if (!shareToken.equals(o.optString("job", ""))) return; // basi
+        String step = o.optString("step", "");
+        // Penjaga fase sekaligus mendedup event ganda bridge+callback.
+        if ("detect".equals(step) && sharePhase == 1) {
+            String state = o.optString("state", "");
+            if ("composer".equals(state)) {
+                shareAttempts = 0;
+                proceedShare();
+            } else if ("login".equals(state)) {
+                // Akun kedaluwarsa: tunggu pengguna masuk, jangan gagal.
+                shareAttempts = 0;
+                if (!shareLoginToasted) {
+                    shareLoginToasted = true;
+                    toast(Store.t(this,
+                            "Bagikan menunggu: masuk dulu ke akun ini, isi bagikan dimasukkan sesudahnya.",
+                            "Share waiting: sign in to this account first; the shared content is inserted afterwards."));
+                }
+                scheduleShareTick(2500);
+            } else if (++shareAttempts > 60) {
+                failShare(Store.t(this,
+                        "Bagikan belum bisa dimasukkan: kolom chat tidak ditemukan di halaman akun.",
+                        "Share could not be inserted: no chat field found on the account page."));
+            } else scheduleShareTick(1500);
+        } else if ("attach".equals(step) && sharePhase == 2) {
+            if (o.optBoolean("ok", false)) {
+                shareAttachOk = true;
+                // Beri waktu pratinjau lampiran muncul sebelum teks masuk.
+                String tok = shareToken;
+                ui.postDelayed(() -> {
+                    if (!tok.equals(shareToken) || sharePhase != 2) return;
+                    if (!shareText.isEmpty() && !shareTextOk) {
+                        sharePhase = 3;
+                        evalJob(Js.shareInsert(shareText, shareToken));
+                    } else finishShare();
+                }, 1200);
+            } else if (++shareAttachAttempts <= 2) {
+                sharePhase = 1;
+                scheduleShareTick(1200);
+            } else {
+                // Gambar menyerah, teks tetap diteruskan (jujur di toast akhir).
+                shareAttach = "";
+                sharePhase = 1;
+                toast(Store.t(this,
+                        "Gambar bagikan gagal dilampirkan ke kolom chat.",
+                        "The shared image could not be attached in the chat field."));
+                scheduleShareTick(400);
+            }
+        } else if ("share-insert".equals(step) && sharePhase == 3) {
+            if (o.optBoolean("ok", false)) {
+                shareTextOk = true;
+                finishShare();
+            } else if (++shareAttempts > 8) {
+                failShare(Store.t(this,
+                        "Teks bagikan gagal masuk kolom chat. Salin manual dari aplikasi pengirim bila perlu.",
+                        "The shared text could not enter the chat field. Copy it manually from the sending app if needed."));
+            } else {
+                sharePhase = 1;
+                scheduleShareTick(1500);
+            }
+        }
+    }
+
+    /** Kolom chat terbukti ada: lampiran dulu (pola job), baru teks. */
+    private void proceedShare() {
+        if (!shareAttach.isEmpty() && !shareAttachOk) {
+            sharePhase = 2;
+            sendShareAttachment();
+        } else if (!shareText.isEmpty() && !shareTextOk) {
+            sharePhase = 3;
+            evalJob(Js.shareInsert(shareText, shareToken));
+        } else finishShare();
+    }
+
+    /** Kirim berkas gambar bagikan ke halaman per potongan base64,
+     *  mekanisme attach yang sama dengan job Broadcast/Talk. */
+    private void sendShareAttachment() {
+        File f = Attach.file(this, shareAttach);
+        if (f == null) {
+            shareAttach = "";
+            toast(Store.t(this,
+                    "Gambar bagikan gagal dilampirkan: berkas tidak ditemukan.",
+                    "The shared image could not be attached: file not found."));
+            sharePhase = 1;
+            scheduleShareTick(400);
+            return;
+        }
+        String tok = shareToken;
+        new Thread(() -> {
+            try {
+                byte[] data;
+                try (InputStream in = new java.io.FileInputStream(f)) {
+                    ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                    byte[] buf = new byte[65536]; int n;
+                    while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+                    data = bos.toByteArray();
+                }
+                String b64 = Base64.encodeToString(data, Base64.NO_WRAP);
+                ui.post(() -> { if (web != null) web.evaluateJavascript(
+                        Js.attachBegin(f.getName(), "image/jpeg", tok), null); });
+                int chunk = 120_000;
+                for (int i = 0; i < b64.length(); i += chunk) {
+                    String part = b64.substring(i, Math.min(b64.length(), i + chunk));
+                    ui.post(() -> { if (web != null) web.evaluateJavascript(
+                            Js.attachChunk(part, tok), null); });
+                    Thread.sleep(60);
+                }
+                Thread.sleep(300);
+                ui.post(() -> evalJob(Js.attachFinish(tok)));
+            } catch (Exception e) {
+                ui.post(() -> {
+                    if (!tok.equals(shareToken) || sharePhase != 2) return;
+                    shareAttach = "";
+                    toast(Store.t(this,
+                            "Gambar bagikan gagal dilampirkan ke kolom chat.",
+                            "The shared image could not be attached in the chat field."));
+                    sharePhase = 1;
+                    scheduleShareTick(400);
+                });
+            }
+        }).start();
+    }
+
+    private void finishShare() {
+        boolean text = shareTextOk;
+        boolean image = shareAttachOk;
+        clearShare();
+        if (text && image) toast(Store.t(this,
+                "Teks + gambar bagikan sudah di kolom chat — belum terkirim. Periksa, lalu kirim sendiri.",
+                "Shared text + image are in the chat field — not sent yet. Check, then send it yourself."));
+        else if (text) toast(Store.t(this,
+                "Teks bagikan sudah di kolom chat — belum terkirim. Periksa, lalu kirim sendiri.",
+                "Shared text is in the chat field — not sent yet. Check, then send it yourself."));
+        else if (image) toast(Store.t(this,
+                "Gambar bagikan sudah terlampir di kolom chat — belum terkirim. Periksa, lalu kirim sendiri.",
+                "Shared image is attached in the chat field — not sent yet. Check, then send it yourself."));
+    }
+
+    private void failShare(String message) {
+        clearShare();
+        toast(message);
+    }
+
+    private void clearShare() {
+        sharePhase = 0;
+        shareToken = "";
+        shareText = "";
+        shareAttach = "";
+        shareAttempts = 0;
+        shareAttachAttempts = 0;
+        shareAttachOk = false;
+        shareTextOk = false;
+    }
+
     private void toast(String s) { ui.post(() -> Toast.makeText(this, s, Toast.LENGTH_SHORT).show()); }
 
     @Override public void onBackPressed() {
@@ -2797,6 +3358,12 @@ public abstract class BaseAccountActivity extends Activity {
         Store.touchActive(this, slot());
         Store.touchWarm(this, slot());
         if (web != null) web.onResume();
+        // v1.1.3: saklar Enter mungkin diubah di Pengaturan selagi tab
+        // hangat; suntik ulang benderanya + segarkan strip pindah akun.
+        if (web != null && pageReady && isMuseUrl(web.getUrl()))
+            web.evaluateJavascript(Js.enterNewline(Store.enterNewline(this)), null);
+        refreshQuickSwitch();
+        if (sharePhase == 1) scheduleShareTick(600);
         updateOriginLabel(web == null ? null : web.getUrl());
         // v1.9.6: kembali ke halaman akun = probe tertaut lagi (sesi yang
         // sudah masuk sebelum update terdeteksi tanpa login ulang).
@@ -2826,6 +3393,7 @@ public abstract class BaseAccountActivity extends Activity {
         CookieManager.getInstance().flush();
     }
     @Override protected void onDestroy() {
+        stopProxyBridge();
         // v1.9.8: slot mati di tengah job tidak lagi membuat service
         // menunggu 260 dtk — tulis hasil gagal jujur (clicked dibawa).
         if (!jobMode.isEmpty()) {
@@ -2842,6 +3410,7 @@ public abstract class BaseAccountActivity extends Activity {
                 diag("destroy mode=" + m + " fase=" + jobPhase);
             } catch (Exception ignored) {}
         }
+        clearShare(); // v1.1.3: antrean Bagikan tidak lanjut sesudah slot mati
         stopLoops(); // A13: heartbeat/watch berhenti
         if (loadShowTick != null) ui.removeCallbacks(loadShowTick);
         if (loadTimeoutTick != null) ui.removeCallbacks(loadTimeoutTick);

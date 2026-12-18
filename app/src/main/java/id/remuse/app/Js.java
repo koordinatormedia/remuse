@@ -189,6 +189,78 @@ public final class Js {
         "}catch(e){o.reason='error';o.err=''+e;}return BC.report(o);})()";
     }
 
+    /**
+     * v1.1.3 Bagikan dari aplikasi lain: teks masuk kolom chat TANPA
+     * dikirim. Berbeda dari bcInsert (job, menolak menimpa draft),
+     * teks bagikan DITAMBAHKAN sesudah draft yang ada dengan pemisah
+     * baris baru — draft pengguna tidak hilang, pengguna memeriksa
+     * lalu mengirim sendiri lewat tombol kirim.
+     */
+    public static String shareInsert(String text, String token) {
+        return bcPrelude(token) +
+        "(function(){var o={step:'share-insert',ok:false};try{var el=BC.composer();" +
+        "if(!el||el.disabled||el.readOnly){o.reason='nocomposer';return BC.report(o);}" +
+        "var text=" + quote(text) + ";var existing=BC.text(el);" +
+        "if(existing&&BC.norm(text)&&BC.norm(existing).indexOf(BC.norm(text))>=0)" +
+        "{o.ok=true;o.via='already';el.focus();return BC.report(o);}" +
+        "var combined=existing?existing.replace(/\\s+$/,'')+'\\n'+text:text;" +
+        "el.focus();" +
+        "if(el.tagName==='TEXTAREA'||el.tagName==='INPUT'){" +
+        "var proto=el.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;" +
+        "var desc=Object.getOwnPropertyDescriptor(proto,'value');" +
+        "if(desc&&desc.set)desc.set.call(el,combined);else el.value=combined;" +
+        "try{el.setSelectionRange(combined.length,combined.length);}catch(e){}" +
+        "try{el.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:text}));}" +
+        "catch(e){el.dispatchEvent(new Event('input',{bubbles:true}));}" +
+        "el.dispatchEvent(new Event('change',{bubbles:true}));}" +
+        "else{var done=false;try{var sel=getSelection();var range=document.createRange();" +
+        "range.selectNodeContents(el);sel.removeAllRanges();sel.addRange(range);" +
+        "done=document.execCommand('insertText',false,combined);}catch(e){}" +
+        "if(!done){el.textContent=combined;el.dispatchEvent(new Event('input',{bubbles:true}));}}" +
+        "o.ok=BC.norm(BC.text(el)).indexOf(BC.norm(text))>=0;if(!o.ok)o.reason='notapplied';" +
+        "}catch(e){o.reason='error';o.err=''+e;}return BC.report(o);})()";
+    }
+
+    /**
+     * v1.1.3 Enter = baris baru di kolom chat muse.ai (saklar
+     * Pengaturan, default hidup). Listener keydown capture di
+     * document: hanya Enter polos sungguhan dari keyboard
+     * (e.isTrusted; Enter sintetis fallback kirim job bcSend tidak
+     * boleh ikut dicegat), tanpa Shift/Ctrl/Meta/Alt, bukan
+     * komposisi IME, yang targetnya kolom chat; dicegat sebelum
+     * handler halaman sempat mengirim, lalu baris baru disisipkan di
+     * posisi kursor. Kirim tetap tombol kirim. Dipasang sekali per
+     * dokumen; suntik ulang hanya memperbarui bendera hidup/mati,
+     * jadi navigasi SPA (dokumen sama, komposer baru) tetap tertutup
+     * karena komposer dicari ulang tiap ketukan.
+     */
+    public static String enterNewline(boolean on) {
+        return bcPrelude("") +
+        "(function(){window.__remuseEnterNewlineOn=" + on + ";" +
+        "if(window.__remuseEnterNewlineHook)return;window.__remuseEnterNewlineHook=true;" +
+        "document.addEventListener('keydown',function(e){" +
+        "if(!window.__remuseEnterNewlineOn||!e.isTrusted)return;" +
+        "if(!(e.key==='Enter'||e.keyCode===13))return;" +
+        "if(e.shiftKey||e.ctrlKey||e.metaKey||e.altKey||e.isComposing)return;" +
+        "var el=null;try{el=BC.composer();}catch(x){}if(!el)return;" +
+        "if(e.target!==el&&!(el.contains&&el.contains(e.target)))return;" +
+        "e.preventDefault();e.stopPropagation();" +
+        "if(e.stopImmediatePropagation)e.stopImmediatePropagation();" +
+        "try{if(el.tagName==='TEXTAREA'||el.tagName==='INPUT'){" +
+        "var start=el.selectionStart==null?el.value.length:el.selectionStart;" +
+        "var end=el.selectionEnd==null?start:el.selectionEnd;" +
+        "var next=el.value.substring(0,start)+'\\n'+el.value.substring(end);" +
+        "var proto=el.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;" +
+        "var desc=Object.getOwnPropertyDescriptor(proto,'value');" +
+        "if(desc&&desc.set)desc.set.call(el,next);else el.value=next;" +
+        "try{el.setSelectionRange(start+1,start+1);}catch(x){}" +
+        "try{el.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertLineBreak',data:null}));}" +
+        "catch(x){el.dispatchEvent(new Event('input',{bubbles:true}));}}" +
+        "else{var done=false;try{done=document.execCommand('insertLineBreak');}catch(x){}" +
+        "if(!done)try{document.execCommand('insertText',false,'\\n');}catch(x){}}" +
+        "}catch(x){}},true);})()";
+    }
+
     public static String bcSend(String needle, boolean allowClick, boolean clickedBefore) { return bcSend(needle, allowClick, clickedBefore, ""); }
     public static String bcSend(String needle, boolean allowClick, boolean clickedBefore, String token) {
         return bcPrelude(token) +
@@ -401,6 +473,154 @@ public final class Js {
         "||clickBy(['settings','pengaturan'])||clickBy(['menu','profile','profil','account','akun']);}" +
         "if(o.clicked)window.__mkUsage.last=now;}" +
         "}catch(e){o.err=''+e;}return BC.report(o);})()";
+    }
+
+    /**
+     * Pembaca kuota jalur DATA (v1.1.3, pola dipelajari dari catatan
+     * studi repo multi-akun; kode ditulis sendiri): JS di dalam
+     * WebView slot POST Server Action Next.js fetchSubscriptionAction
+     * ke muse.ai dengan credentials include (cookie slot ikut,
+     * tanpa ekstrak cookie), parse respons RSC subscription.usage
+     * {percentUsed,resetsAt} + topupBalance/topupTotal. Action id
+     * dari cache Store bila ada; bila gagal/tidak ada, dicari
+     * otomatis dari bundle /_next/static/*.js (script halaman +
+     * HTML beranda, maks 24 berkas, 4 sejajar; kandidat kuat
+     * createServerReference didahulukan, maks 4 dicoba berurutan).
+     * Hasil async disimpan di window.__remuseUsageData (dipoll
+     * usageDataPoll lewat ValueCallback) dan dilaporkan lewat
+     * bridge bila terlihat. Gagal -> pemanggil jatuh ke usageStep.
+     */
+    public static String usageData(String token, String cachedActionId) {
+        return bcPrelude(token) +
+        "(function(){" +
+        "var CACHED=" + quote(cachedActionId == null ? "" : cachedActionId) + ";" +
+        "var o={step:'usage-data',ok:false,reason:'',actionId:''};" +
+        "function done(r){try{window.__remuseUsageData={token:BC_TOKEN,result:r};}catch(e){}" +
+        "try{BC.report(r);}catch(e){}}" +
+        "function fail(reason){o.ok=false;o.reason=reason;done(o);}" +
+        "function validId(id){return typeof id==='string'&&/^[a-f0-9]{32,64}$/i.test(id);}" +
+        "function withTimeout(p,ms){var t=null;var q=new Promise(function(_,rej){" +
+        "t=setTimeout(function(){rej(new Error('timeout'));},ms);});" +
+        "return Promise.race([p,q]).then(function(v){clearTimeout(t);return v;}," +
+        "function(e){clearTimeout(t);throw e;});}" +
+        "function fetchText(url,opts,ms){" +
+        "var ctl=null;try{ctl=new AbortController();}catch(e){}" +
+        "var oo={};for(var k in opts)oo[k]=opts[k];" +
+        "oo.credentials='include';if(ctl)oo.signal=ctl.signal;" +
+        "var timer=ctl?setTimeout(function(){try{ctl.abort();}catch(e){}},ms):null;" +
+        "return withTimeout(fetch(url,oo),ms+1000).then(function(r){" +
+        "return r.text().then(function(t){if(timer)clearTimeout(timer);" +
+        "return {status:r.status,text:t};});}).catch(function(e){" +
+        "if(timer)clearTimeout(timer);throw e;});}" +
+        "function findSub(v,depth,found){" +
+        "if(!v||typeof v!=='object'||depth>12)return;" +
+        "if(found.done&&found.balance!==undefined&&found.total!==undefined)return;" +
+        "if(Array.isArray(v)){for(var i=0;i<v.length;i++)findSub(v[i],depth+1,found);return;}" +
+        "if(typeof v.topupBalance==='number'&&found.balance===undefined)found.balance=v.topupBalance;" +
+        "if(typeof v.topupTotal==='number'&&found.total===undefined)found.total=v.topupTotal;" +
+        "var u=v.usage;" +
+        "if(!found.done&&u&&typeof u==='object'&&(typeof u.percentUsed==='number'" +
+        "||typeof u.resetsAt==='string'||typeof u.resetsAt==='number')){" +
+        "found.weekly=(typeof u.percentUsed==='number')?u.percentUsed:-1;" +
+        "found.resetsAt=(u.resetsAt===undefined||u.resetsAt===null)?'':String(u.resetsAt);" +
+        "if(typeof v.topupBalance==='number')found.balance=v.topupBalance;" +
+        "if(typeof v.topupTotal==='number')found.total=v.topupTotal;" +
+        "if(typeof u.topupBalance==='number')found.balance=u.topupBalance;" +
+        "if(typeof u.topupTotal==='number')found.total=u.topupTotal;" +
+        "var lab=v.planName||v.plan||v.tier||v.label||u.planName||u.plan||'';" +
+        "if(typeof lab==='string'&&lab.length<=40)found.plan=lab;" +
+        "found.done=true;}" +
+        "for(var key in v)findSub(v[key],depth+1,found);}" +
+        "function parseRsc(text){" +
+        "var found={done:false,weekly:-1,resetsAt:'',plan:''};" +
+        "var lines=String(text||'').split('\\n');" +
+        "for(var i=0;i<lines.length&&i<300;i++){" +
+        "if(found.done&&found.balance!==undefined&&found.total!==undefined)break;" +
+        "var line=lines[i];var a=line.indexOf('{');var b=line.indexOf('[');" +
+        "var start=(a<0)?b:((b<0)?a:Math.min(a,b));if(start<0)continue;" +
+        "try{findSub(JSON.parse(line.substring(start)),0,found);}catch(e){}}" +
+        "if(!found.done){" +
+        "try{findSub(JSON.parse(String(text||'')),0,found);}catch(e){}}" +
+        "return found;}" +
+        "function postAction(id){" +
+        "return fetchText(location.origin+'/',{method:'POST'," +
+        "headers:{'Next-Action':id,'Accept':'text/x-component'," +
+        "'Content-Type':'text/plain;charset=UTF-8'}," +
+        "body:JSON.stringify([{includeAgreement:false}])},9000).then(function(r){" +
+        "o.httpStatus=r.status;" +
+        "if(r.status<200||r.status>=300)throw new Error('http-'+r.status);" +
+        "var f=parseRsc(r.text);" +
+        "if(!f.done)throw new Error('no-subscription');" +
+        "o.ok=true;o.reason='';o.actionId=id;o.weeklyUsedPct=f.weekly;" +
+        "o.resetsAt=f.resetsAt;o.plan=f.plan||'';" +
+        "if(f.balance!==undefined)o.topupBalance=f.balance;" +
+        "if(f.total!==undefined)o.topupTotal=f.total;" +
+        "return o;});}" +
+        "function idNearName(js){" +
+        "var name='fetchSubscriptionAction';var idx=js.indexOf(name);" +
+        "while(idx>=0){" +
+        "var from=Math.max(0,idx-700);" +
+        "var win=js.substring(from,Math.min(js.length,idx+700));" +
+        "var m=win.match(/createServerReference\\s*\\)?\\s*\\(\\s*[\"']([a-f0-9]{32,64})[\"']/i);" +
+        "if(m&&validId(m[1]))return {id:m[1],strong:true};" +
+        "var all=win.match(/[\"']([a-f0-9]{32,64})[\"']/gi);" +
+        "if(all){for(var i=0;i<all.length;i++){" +
+        "var cand=all[i].replace(/[\"']/g,'');" +
+        "if(validId(cand))return {id:cand,strong:false};}}" +
+        "idx=js.indexOf(name,idx+name.length);}" +
+        "return null;}" +
+        "function bundleUrls(){" +
+        "var seen={};var urls=[];" +
+        "function add(u){if(!u)return;try{u=new URL(u,location.origin).href;}catch(e){return;}" +
+        "if(u.indexOf('/_next/static/')<0||u.indexOf('.js')<0)return;" +
+        "if(!seen[u]){seen[u]=1;urls.push(u);}}" +
+        "try{var scripts=document.querySelectorAll('script[src],link[href]');" +
+        "for(var i=0;i<scripts.length;i++)add(scripts[i].src||scripts[i].href);}catch(e){}" +
+        "return fetchText(location.origin+'/',{method:'GET'," +
+        "headers:{'Accept':'text/html'}},7000).then(function(r){" +
+        "var html=String(r.text||'').replace(/\\\\u002f/gi,'/').replace(/\\\\\\//g,'/');" +
+        "var m=html.match(/\\/_next\\/static\\/[^\\s\"'<>\\\\]+\\.js/g);" +
+        "if(m)for(var j=0;j<m.length;j++)add(m[j]);" +
+        "return urls.slice(0,24);}).catch(function(){return urls.slice(0,24);});}" +
+        "function discover(){" +
+        "return bundleUrls().then(function(urls){" +
+        "var pos=0;var strong=[];var weak=[];" +
+        "function addCand(c){if(!c||c.id===CACHED)return;" +
+        "var list=c.strong?strong:weak;" +
+        "if(list.indexOf(c.id)<0&&strong.indexOf(c.id)<0&&weak.indexOf(c.id)<0)list.push(c.id);}" +
+        "function batch(){" +
+        "if(pos>=urls.length||strong.length)return Promise.resolve(" +
+        "strong.concat(weak).slice(0,4));" +
+        "var part=urls.slice(pos,pos+4);pos+=4;" +
+        "return Promise.all(part.map(function(u){" +
+        "return fetchText(u,{method:'GET'},7000).then(function(r){" +
+        "return (r.status>=200&&r.status<300)?idNearName(r.text):null;})" +
+        ".catch(function(){return null;});})).then(function(cands){" +
+        "for(var i=0;i<cands.length;i++)addCand(cands[i]);" +
+        "return batch();});}" +
+        "return batch();});}" +
+        "function tryCandidates(ids){" +
+        "if(!ids.length)return Promise.reject(new Error('no-action-id'));" +
+        "return postAction(ids[0]).catch(function(e){" +
+        "if(ids.length<2)throw e;return tryCandidates(ids.slice(1));});}" +
+        "try{" +
+        "if(!/(^|\\.)muse\\.ai$/i.test(location.hostname||'')){fail('bukan-muse');return '';}" +
+        "var first=validId(CACHED)?postAction(CACHED):Promise.reject(new Error('no-cache'));" +
+        "first.then(function(r){done(r);}).catch(function(e1){" +
+        "discover().then(function(ids){" +
+        "if(!ids.length){fail(validId(CACHED)" +
+        "?String(e1&&e1.message||e1||'gagal'):'no-action-id');return;}" +
+        "return tryCandidates(ids).then(function(r){done(r);});" +
+        "}).catch(function(e2){fail(String(e2&&e2.message||e2||'gagal'));});});" +
+        "}catch(e){fail('error');}" +
+        "return '';})()";
+    }
+
+    /** Poll hasil usageData async; "" bila belum selesai. */
+    public static String usageDataPoll(String token) {
+        return bcPrelude(token) +
+        "(function(){var r=window.__remuseUsageData;" +
+        "if(r&&r.token===BC_TOKEN)return BC.report(r.result);return '';})()";
     }
 
     // --- v1.4.0 lampiran gambar: base64 dikirim per potongan, dibangun jadi File,

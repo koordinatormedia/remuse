@@ -20,7 +20,8 @@ public final class UsageParser {
         String low = text.toLowerCase(Locale.US);
         boolean head = low.contains("usage") || low.contains("penggunaan")
                 || low.contains("pemakaian") || low.contains("weekly limit")
-                || low.contains("batas mingguan") || Features.hasExtraAnchor(low);
+                || low.contains("batas mingguan") || low.contains("diatur ulang")
+                || Features.hasExtraAnchor(low);
         if (!head) return null;
         int score = Features.usageCandidateScore(text);
         if (score < 2) return null;
@@ -31,6 +32,7 @@ public final class UsageParser {
             double weeklyPct = Features.weeklyUsedPercent(text);
             boolean anyNumber = extra >= 0 || extraPct >= 0 || weeklyPct >= 0;
             o.put("ok", anyNumber);
+            o.put("source", "ui"); // jalur cadangan klik/baca tampilan
             o.put("score", score);
             if (extra >= 0) {
                 o.put("tokensLeft", Features.formatTokens(extra, false));
@@ -38,16 +40,20 @@ public final class UsageParser {
             }
             if (extraPct >= 0) o.put("extraUsedPct", extraPct);
             if (weeklyPct >= 0) o.put("weeklyUsedPct", weeklyPct);
+            // Format baru: "Batas mingguan diatur ulang pada 24 Des".
             Matcher m = Pattern.compile(
-                    "(?:weekly limit resets(?: on)?|batas mingguan[^\\n]*?reset[^\\n]*?|reset mingguan|resets on)\\s*[:]?\\s*([^\\n]{3,48})",
+                    "(?:batas mingguan[^\\n/]*?(?:diatur ulang|reset)(?:\\s+pada|\\s+on)?"
+                            + "|weekly limit resets(?:\\s+on)?|reset mingguan(?:\\s+pada)?"
+                            + "|diatur ulang pada|resets on)\\s*[:]?\\s*([^\\n/]{3,48})",
                     Pattern.CASE_INSENSITIVE).matcher(text);
-            if (m.find()) o.put("weeklyReset", m.group(1).trim());
+            if (m.find()) o.put("weeklyReset",
+                    m.group(1).trim().replaceAll("[.\\s]+$", ""));
             m = Pattern.compile(
                     "(?:plan|paket)\\s*[:\\-]?\\s*([A-Za-z][A-Za-z0-9 +]{1,30})",
                     Pattern.CASE_INSENSITIVE).matcher(text);
             if (m.find()) o.put("plan", m.group(1).trim());
             m = Pattern.compile(
-                    "(never expires|tidak kedaluwarsa|berlaku selamanya|(?:expires|kedaluwarsa|berlaku sampai)\\s*[:]?\\s*[^\\n]{3,40})",
+                    "(never expires|tidak pernah kedaluwarsa|tidak kedaluwarsa|berlaku selamanya|(?:expires|kedaluwarsa|berlaku sampai)\\s*[:]?\\s*[^\\n/]{3,40})",
                     Pattern.CASE_INSENSITIVE).matcher(text);
             if (m.find()) o.put("extraExpiry", m.group(1).trim());
             StringBuilder sb = new StringBuilder();
@@ -58,6 +64,8 @@ public final class UsageParser {
                 if (ll.contains("usage") || ll.contains("penggunaan") || ll.contains("pemakaian")
                         || ll.contains("token") || ll.contains("weekly") || ll.contains("mingguan")
                         || ll.contains("limit") || ll.contains("batas") || ll.contains("reset")
+                        || ll.contains("diatur ulang") || ll.contains("digunakan")
+                        || ll.contains("kedaluwarsa") || ll.contains("expires")
                         || ll.contains("%") || ll.contains("plan") || ll.contains("paket")
                         || ll.contains("saldo") || ll.contains("kredit"))
                     sb.append(l).append("\n");

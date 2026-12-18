@@ -2,6 +2,7 @@
 <resources>
     <string name="widget_desc">Favorite account and quick Remuse Send Broadcast, follows the app theme</string>
     <string name="tile_label">Remuse Broadcast</string>
+    <string name="label_share">Share to Remuse</string>
     <string name="label_broadcast">Send Broadcast</string>
     <string name="label_talk">Muse Talk</string>
     <string name="label_diagnostics">Diagnostics</string>
