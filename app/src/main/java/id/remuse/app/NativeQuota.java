@@ -57,6 +57,17 @@ final class NativeQuota {
     static final String ACTION_ID_FALLBACK =
             "406cd44441421b58cea8309747129141947de9f499";
     private static final int TIMEOUT_MS = 8_000;
+    // Header persis referensi Nexora/multi-akun (protocol_muse.rs
+    // muse_headers + protocol_client.rs CHROME_UA): UA desktop Mac
+    // Chrome 136 tetap, BUKAN UA WebView slot, plus sec-ch-ua /
+    // sec-fetch. v1.2.0 hanya mengirim Cookie/Accept/Content-Type/
+    // next-action/Origin/Referer + UA Android slot -> 403 WAF di HP.
+    // Referensi tidak mengirim RSC, Next-Router-State-Tree, maupun
+    // Accept-Language, jadi kita juga tidak.
+    static final String CHROME_UA =
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+            + "AppleWebKit/537.36 (KHTML, like Gecko) "
+            + "Chrome/136.0.0.0 Safari/537.36";
     private static final int BODY_CAP = 2 * 1024 * 1024;
     private static volatile String cachedActionId = null;
 
@@ -86,6 +97,9 @@ final class NativeQuota {
     static Result fetch(String cookie, String userAgent, Proxy proxy,
                         String proxyUser, String proxyPass, long deadlineMs,
                         String baseUrl) {
+        String auth = authCheck(cookie, proxy, proxyUser, proxyPass,
+                deadlineMs, baseUrl);
+        if (auth != null) return new Result(null, auth);
         String lastReason = "native-no-subscription";
         List<String> ids = new ArrayList<>();
         String cached = cachedActionId;
@@ -125,6 +139,55 @@ final class NativeQuota {
         return new Result(null, lastReason);
     }
 
+    /** muse_headers referensi persis; accept dioverride pemanggil. */
+    private static void museHeaders(HttpURLConnection c, String cookie,
+                                    String accept) {
+        c.setRequestProperty("Cookie", cookie);
+        c.setRequestProperty("Origin", "https://muse.ai");
+        c.setRequestProperty("Referer", "https://muse.ai/");
+        c.setRequestProperty("Accept", accept);
+        c.setRequestProperty("sec-ch-ua",
+                "\"Chromium\";v=\"136\", \"Google Chrome\";v=\"136\", "
+                + "\"Not.A/Brand\";v=\"99\"");
+        c.setRequestProperty("sec-ch-ua-mobile", "?0");
+        c.setRequestProperty("sec-ch-ua-platform", "\"macOS\"");
+        c.setRequestProperty("sec-fetch-site", "same-origin");
+        c.setRequestProperty("sec-fetch-mode", "cors");
+        c.setRequestProperty("sec-fetch-dest", "empty");
+        c.setRequestProperty("User-Agent", CHROME_UA);
+    }
+
+    /**
+     * Auth check dulu seperti fetch_account_status referensi:
+     * POST /api/auth/check {} -> 401/403 berarti sesi kedaluwarsa
+     * (native-auth-<kode>), dibedakan dari 403 WAF pada action.
+     * Kegagalan jaringan/timeout tidak menghalangi percobaan kuota.
+     */
+    private static String authCheck(String cookie, Proxy proxy,
+                                    String proxyUser, String proxyPass,
+                                    long deadlineMs, String baseUrl) {
+        HttpURLConnection c = null;
+        try {
+            c = open(baseUrl + "/api/auth/check", proxy, proxyUser,
+                    proxyPass, deadlineMs);
+            c.setRequestMethod("POST");
+            c.setDoOutput(true);
+            museHeaders(c, cookie, "application/json");
+            c.setRequestProperty("Content-Type", "application/json");
+            byte[] body = "{}".getBytes(StandardCharsets.UTF_8);
+            c.setFixedLengthStreamingMode(body.length);
+            try (OutputStream os = c.getOutputStream()) { os.write(body); }
+            int code = c.getResponseCode();
+            readBody(c, code);
+            if (code == 401 || code == 403) return "native-auth-" + code;
+            return null;
+        } catch (Exception e) {
+            return null;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
     private static Result postAction(String cookie, String userAgent,
                                      Proxy proxy, String proxyUser,
                                      String proxyPass, long deadlineMs,
@@ -134,14 +197,9 @@ final class NativeQuota {
             c = open(baseUrl + "/", proxy, proxyUser, proxyPass, deadlineMs);
             c.setRequestMethod("POST");
             c.setDoOutput(true);
-            c.setRequestProperty("Cookie", cookie);
-            c.setRequestProperty("Accept", "text/x-component");
+            museHeaders(c, cookie, "text/x-component");
             c.setRequestProperty("Content-Type", "text/plain;charset=UTF-8");
             c.setRequestProperty("next-action", actionId);
-            c.setRequestProperty("Origin", baseUrl);
-            c.setRequestProperty("Referer", baseUrl + "/");
-            if (userAgent != null && !userAgent.isEmpty())
-                c.setRequestProperty("User-Agent", userAgent);
             byte[] body = "[{\"includeAgreement\":true}]"
                     .getBytes(StandardCharsets.UTF_8);
             c.setFixedLengthStreamingMode(body.length);
@@ -215,10 +273,8 @@ final class NativeQuota {
         try {
             c = open(url, proxy, proxyUser, proxyPass, deadlineMs);
             c.setRequestMethod("GET");
-            if (cookie != null && !cookie.isEmpty())
-                c.setRequestProperty("Cookie", cookie);
-            if (userAgent != null && !userAgent.isEmpty())
-                c.setRequestProperty("User-Agent", userAgent);
+            museHeaders(c, cookie == null ? "" : cookie,
+                    "application/json");
             int code = c.getResponseCode();
             if (code != 200) return null;
             return readBody(c, code);
