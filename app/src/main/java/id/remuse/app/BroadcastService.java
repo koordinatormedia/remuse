@@ -14,7 +14,8 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
- * Orkestrator job berurutan (broadcast / talk / usage / ip / export / import).
+ * Orkestrator job berurutan (broadcast / talk / ip / export / import).
+ * Kuota bukan job lagi sejak v1.1.6 (observer di halaman hidup).
  * Job diambil satu per satu dari antrean job_queue.json; job yang sedang
  * jalan dicerminkan ke job.json, progres ditulis ke job_status.json.
  */
@@ -355,7 +356,15 @@ public class BroadcastService extends Service {
                 writeStatus(jobId, mode, "running", i, targets.length(), results, Store.displayName(this, slot));
                 if (progress != null) progress.set(i, "sending", "", false);
                 JSONObject skipped = null;
-                if (isSendMode(mode) && jobCancelled(jobId)) {
+                if ("usage".equals(mode)) {
+                    // Antrean job kuota versi lama: jangan buka slot
+                    // dingin dari latar; kuota terbaca saat akun dibuka.
+                    skipped = result(slot, false, Store.t(this,
+                            "job kuota lama dibatalkan; kuota terbaca saat akun dibuka",
+                            "legacy quota job cancelled; quota is read when the account opens"), "");
+                    try { skipped.put("skipped", true); } catch (Exception ignored) {}
+                }
+                if (skipped == null && isSendMode(mode) && jobCancelled(jobId)) {
                     skipped = result(slot, false, Store.t(this,
                             "dibatalkan pengguna", "cancelled by user"), "");
                     try { skipped.put("skipped", true); } catch (Exception ignored) {}
@@ -839,7 +848,7 @@ public class BroadcastService extends Service {
                 return result(slot, false, Store.t(this, "gagal membuka akun: ", "could not open account: ") + e.getMessage(), "");
             }
         }
-        long budget = "talk".equals(mode) ? 260_000 : "usage".equals(mode) ? 90_000
+        long budget = "talk".equals(mode) ? 260_000
                 : ("export".equals(mode) || "import".equals(mode)) ? 30_000
                 : (job != null && job.optBoolean("wantReply", false)) ? 260_000 : 140_000;
         long deadline = System.currentTimeMillis() + budget;

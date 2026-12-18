@@ -89,12 +89,6 @@ public class MainActivity extends Activity {
     private boolean exportPasswordSet = false;
     private List<Integer> pendingExportSlots = new ArrayList<>();
     private long pendingExportStartedAt = 0;
-    private String syncJobId = "";
-    // v1.1.3: baca kuota otomatis semua akun tertaut, per batch
-    // sebesar cap hangat, berantai sesudah batch sebelumnya selesai.
-    private String autoUsageJobId = "";
-    private final java.util.Set<Integer> autoUsageAttempted =
-            new java.util.HashSet<>();
     private final java.util.concurrent.atomic.AtomicBoolean updateBusy =
             new java.util.concurrent.atomic.AtomicBoolean(false);
     private static final Object PROXY_TEST_LOCK = new Object();
@@ -385,7 +379,9 @@ public class MainActivity extends Activity {
         List<Intent> queued = new ArrayList<>(deferredIntents);
         deferredIntents.clear();
         for (Intent intent : queued) runLaunchExtras(intent);
-        maybeAutoSyncUsage();
+        // v1.1.6: kuota TIDAK dibaca antre serial ke slot dingin
+        // saat aplikasi dibuka; terbaca di halaman akun yang hidup
+        // (dibuka/resume/manual), pola referensi.
         maybePeriodicProxyTest();
     }
     @Override protected void onPause() {
@@ -409,7 +405,7 @@ public class MainActivity extends Activity {
         }
         if (PinGate.isSet(this) && !PinGate.isUnlocked(this)) { maybePinGate(); return; }
         if (!uiUnlocked) { onUnlocked(); return; }
-        render(); maybeAutoSyncUsage(); maybePeriodicProxyTest(); WidgetProvider.refresh(this);
+        render(); maybePeriodicProxyTest(); WidgetProvider.refresh(this);
         checkRamCloseNotice();
     }
     /** v1.1.2 RAM otomatis: sinyal memori berat -> tutup tab hangat
@@ -1661,25 +1657,56 @@ public class MainActivity extends Activity {
         base += " · " + t("kesehatan ", "health ") + Store.healthScore(this, slot) + "/100";
         return base;
     }
-    /** v1.11.0 Audit Semua: job usage semua akun lalu laporan ringkas. */
+    /** Audit Semua: sinyal sync ke slot hangat + laporan dari data
+     *  terakhir (v1.1.6: bukan job usage antre ke slot dingin). */
     private void auditAllAccounts() {
         List<Integer> targets = usedSlots();
         if (targets.isEmpty()) {
             toast(t("Belum ada akun tertaut", "No linked accounts yet"));
             return;
         }
-        String id = startJob("usage", "", targets);
-        if (id.isEmpty()) return;
-        toast(t("Mengaudit ", "Auditing ") + targets.size()
-                + t(" akun… laporan tampil sesudah selesai",
-                        " accounts… report shows when done"));
-        waitJobThen(id, () -> Ui.dialog(this)
+        int warm = syncWarmUsage(targets);
+        Ui.dialog(this)
                 .setTitle(t("Audit semua akun", "Audit all accounts"))
                 .setMessage(Extras.auditReport(this, targets)
                         + "\n\n" + t(
-                        "Skor dari sinyal terbaca terakhir; akun yang halamannya belum sempat diperiksa tampil apa adanya.",
-                        "Scores use the latest readable signals; accounts not yet checked show as-is."))
-                .setPositiveButton(t("Tutup", "Close"), null).show());
+                        "Skor dari sinyal terbaca terakhir; ",
+                        "Scores use the latest readable signals; ")
+                        + warm + t(
+                        " akun hangat sedang disinkronkan kuotanya, akun dingin terbaca saat dibuka.",
+                        " warm accounts are syncing quota now; cold accounts are read when opened."))
+                .setPositiveButton(t("Tutup", "Close"), null).show();
+    }
+
+    /** Sinyal sinkron kuota ke slot hangat saja; mengembalikan
+     *  jumlah slot hangat yang diberi sinyal. Slot dingin tidak
+     *  dibuka dari latar (akar kegagalan job usage lama). */
+    private int syncWarmUsage(List<Integer> targets) {
+        int warm = 0;
+        for (int slot : targets) {
+            if (!Store.isWarm(this, slot)) continue;
+            Intent i = new Intent(BaseAccountActivity.ACTION_USAGE_SYNC);
+            i.setPackage(getPackageName());
+            i.putExtra("slot", slot);
+            sendBroadcast(i);
+            warm++;
+        }
+        if (warm > 0) {
+            // Hasil sync tiba asinkron; segarkan Monitor beberapa kali.
+            ui.postDelayed(this::render, 3000);
+            ui.postDelayed(this::render, 8000);
+        }
+        return warm;
+    }
+
+    /** Baca pemakaian manual: buka akunnya di depan (pola
+     *  referensi); sync jalan di halaman hidupnya. */
+    private void readUsageManually(int slot) {
+        Intent i = new Intent(this, Store.accClass(slot));
+        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        i.putExtra("from_app", true);
+        i.putExtra("usage_sync_manual", true);
+        startActivity(i);
     }
     private void openSlot(int slot) { openSlot(slot, false); }
     private void openSlot(int slot, boolean relogin) {
@@ -1989,28 +2016,42 @@ public class MainActivity extends Activity {
         startActivityForResult(Intent.createChooser(pick, t("Pilih gambar", "Choose image")), 51);
     }
 
-    private boolean usageJobRunning() {
-        JSONObject st = Store.json(this, "job_status.json");
-        return "usage".equals(st.optString("mode", ""))
-                && !"done".equals(st.optString("state", ""))
-                && !st.optString("state", "").isEmpty();
+    /** Label Menyinkronkan hanya dari keadaan sync per slot yang
+     *  segar (<45 dtk); keadaan lama tidak lagi membeku tampil. */
+    private boolean usageSyncing(int slot) {
+        JSONObject st = Store.json(this, "usage_sync_" + slot + ".json");
+        return "syncing".equals(st.optString("state", ""))
+                && System.currentTimeMillis() - st.optLong("at", 0) < 45_000;
+    }
+    private boolean anyUsageSyncing() {
+        for (int slot : usedSlots()) if (usageSyncing(slot)) return true;
+        return false;
     }
 
     // ---------- tab Monitor ----------
     private void renderMonitor() {
         LinearLayout card = Ui.cardView(this);
         card.addView(Ui.text(this, t("Pemakaian & status akun", "Account usage & status"), 17, true));
-        card.addView(Ui.muted(this, t("Pemakaian dibaca otomatis untuk semua akun tertaut saat aplikasi dibuka bila datanya basi (lebih dari 30 menit), langsung dari data akun Muse; bila jalur data gagal, cadangan membaca tampilan pemakaian di halaman akun. Sumber dan umur data ditampilkan apa adanya. Skor kesehatan 0–100 dari: tertaut, sesi hidup, tab hangat, proxy, dan ambang token; sinyal yang belum dicek tidak dihitung sebagai sehat.",
-                "Usage is read automatically for all linked accounts when the app opens if the data is stale (over 30 minutes), directly from the Muse account data; if the data path fails, it falls back to reading the usage display on the account page. Source and data age are shown as-is. Health score 0–100 from: linked, live session, warm tab, proxy, and token threshold; unchecked signals do not count as healthy."), 13));
+        card.addView(Ui.muted(this, t("Pemakaian dibaca di halaman akun yang hidup: otomatis sesudah halaman akun dimuat dan tiap tab akun dibuka lagi, langsung dari data akun Muse; bila jalur data gagal, cadangan membaca tampilan pemakaian yang sedang terlihat. Akun dingin terbaca saat dibuka (ketuk Baca pemakaian). Sumber, umur data, dan alasan gagal ditampilkan apa adanya. Skor kesehatan 0–100 dari: tertaut, sesi hidup, tab hangat, proxy, dan ambang token; sinyal yang belum dicek tidak dihitung sebagai sehat.",
+                "Usage is read on the live account page: automatically after the account page loads and whenever its tab is reopened, directly from the Muse account data; if the data path fails, it falls back to the visible usage display. Cold accounts are read when opened (tap Read usage). Source, data age, and failure reasons are shown as-is. Health score 0–100 from: linked, live session, warm tab, proxy, and token threshold; unchecked signals do not count as healthy."), 13));
         LinearLayout row = Ui.row(this);
-        boolean syncing = usageJobRunning();
+        boolean syncing = anyUsageSyncing();
         Button syncAll = Ui.button(this, syncing
                 ? t("Menyinkronkan…", "Syncing…") : t("Sinkronkan semua", "Sync all"), true);
         Ui.setIconText(syncAll, Ui.I_SYNC, syncing
                 ? t("Menyinkronkan…", "Syncing…") : t("Sinkronkan semua", "Sync all"));
         syncAll.setEnabled(!syncing);
         syncAll.setAlpha(syncing ? 0.55f : 1f);
-        syncAll.setOnClickListener(v -> { syncJobId = startJob("usage", "", usedSlots()); render(); });
+        syncAll.setOnClickListener(v -> {
+            int warm = syncWarmUsage(usedSlots());
+            toast(warm > 0
+                    ? t("Menyinkronkan ", "Syncing ") + warm
+                        + t(" akun hangat; akun dingin terbaca saat dibuka.",
+                            " warm accounts; cold accounts are read when opened.")
+                    : t("Tidak ada tab hangat; buka akunnya atau ketuk Baca pemakaian.",
+                        "No warm tabs; open the account or tap Read usage."));
+            render();
+        });
         row.addView(syncAll, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f));
         Button diag = Ui.button(this, t("Diagnostik", "Diagnostics"), false);
         diag.setOnClickListener(v -> startActivity(new Intent(this, DiagnosticsActivity.class)));
@@ -2031,10 +2072,10 @@ public class MainActivity extends Activity {
                         requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 61);
                     Store.setSetting(this, "acc_notify", checked ? "1" : "0");
                 }));
-        // v1.1.3 otomatis penuh: tidak ada saklar/interval sinkron
-        // pemakaian (satu pintu otomatis, jangan double).
-        card.addView(Ui.muted(this, t("Sinkron pemakaian otomatis penuh untuk semua akun tertaut (tanpa saklar), per batch sebesar batas tab hangat agar RAM tetap ringan.",
-                "Usage sync is fully automatic for all linked accounts (no switch), in batches up to the warm-tab limit to keep RAM light."), 13));
+        // v1.1.6 otomatis di halaman hidup: tidak ada saklar/interval
+        // (satu pintu otomatis, jangan double).
+        card.addView(Ui.muted(this, t("Sinkron pemakaian otomatis penuh di halaman akun yang hidup (tanpa saklar). Sinkronkan semua hanya memberi sinyal ke tab hangat.",
+                "Usage sync is fully automatic on the live account page (no switch). Sync all only signals warm tabs."), 13));
         content.addView(card);
         View queueCard = queueHealthCard();
         if (queueCard != null) content.addView(queueCard);
@@ -2061,11 +2102,12 @@ public class MainActivity extends Activity {
             texts.addView(acctName);
             texts.addView(Ui.muted(this, statusLine(slot), 13));
             r.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            Button sync = Ui.button(this, syncing
+            boolean slotSyncing = usageSyncing(slot);
+            Button sync = Ui.button(this, slotSyncing
                     ? t("Menyinkronkan…", "Syncing…") : t("Baca pemakaian", "Read usage"), false);
-            sync.setEnabled(!syncing);
-            sync.setAlpha(syncing ? 0.55f : 1f);
-            sync.setOnClickListener(v -> { syncJobId = startJob("usage", "", List.of(slot)); render(); });
+            sync.setEnabled(!slotSyncing);
+            sync.setAlpha(slotSyncing ? 0.55f : 1f);
+            sync.setOnClickListener(v -> readUsageManually(slot));
             r.addView(sync);
             c.addView(r);
             JSONObject u = Store.usage(this, slot);
@@ -2381,12 +2423,7 @@ public class MainActivity extends Activity {
                 JSONObject st = Store.json(MainActivity.this, "job_status.json");
                 boolean mine = jobId.equals(st.optString("id", ""));
                 if (mine && "done".equals(st.optString("state", ""))) {
-                    boolean wasAuto = jobId.equals(autoUsageJobId);
-                    if (wasAuto) autoUsageJobId = "";
                     render();
-                    // Batch kuota otomatis berikutnya (akun tertaut
-                    // lain yang masih basi) sesudah batch ini selesai.
-                    if (wasAuto) maybeAutoSyncUsage();
                     return;
                 }
                 if (++ticks == 400)
@@ -5101,55 +5138,6 @@ public class MainActivity extends Activity {
         if (reset.contains("today") || reset.contains("hari ini") || reset.contains("tomorrow") || reset.contains("besok"))
             return t("Batas mingguan reset sebentar lagi: ", "Weekly limit resets soon: ") + u.optString("weeklyReset");
         return "";
-    }
-
-    /** Job baca kuota otomatis sebelumnya masih antre/berjalan? */
-    private boolean autoUsageRunning() {
-        if (autoUsageJobId == null || autoUsageJobId.isEmpty()) return false;
-        JSONObject st = Store.json(this, "job_status.json");
-        if (autoUsageJobId.equals(st.optString("id", ""))
-                && !"done".equals(st.optString("state", ""))
-                && !st.optString("state", "").isEmpty()) return true;
-        if (Store.jobQueued(this, autoUsageJobId)) return true;
-        autoUsageJobId = "";
-        return false;
-    }
-
-    /**
-     * v1.1.3 baca kuota otomatis penuh (tanpa saklar):
-     * SEMUA akun tertaut yang datanya basi/belum ada (percobaan
-     * terakhir >= 30 menit lalu), bukan hanya tab hangat. Dibaca
-     * per batch sebesar cap tab hangat efektif dan berantai sesudah
-     * batch selesai (pollJobStatus), jadi tidak membuka 20 slot
-     * sekaligus; slot yang sudah dicoba sesi ini tidak diulang.
-     */
-    private void maybeAutoSyncUsage() {
-        if (!uiUnlocked || autoUsageRunning()) return;
-        long now = System.currentTimeMillis();
-        List<Integer> due = new ArrayList<>();
-        for (int slot : usedSlots()) {
-            if (autoUsageAttempted.contains(slot)) continue;
-            JSONObject u = Store.usage(this, slot);
-            long last = Math.max(u.optLong("at", 0),
-                    u.optLong("lastAttemptAt", 0));
-            if (last <= 0 || now - last >= 30L * 60_000) due.add(slot);
-        }
-        if (due.isEmpty()) return;
-        // Yang belum pernah terbaca / paling basi didahulukan.
-        due.sort((a, b) -> Long.compare(
-                Math.max(Store.usage(this, a).optLong("at", 0),
-                        Store.usage(this, a).optLong("lastAttemptAt", 0)),
-                Math.max(Store.usage(this, b).optLong("at", 0),
-                        Store.usage(this, b).optLong("lastAttemptAt", 0))));
-        int cap = Math.max(1, Store.effectiveWarmCap(this));
-        List<Integer> batch = new ArrayList<>(
-                due.subList(0, Math.min(cap, due.size())));
-        // Senyap (tanpa toast startJob): ini pekerjaan latar otomatis.
-        String id = Jobs.start(this, "usage", "", batch);
-        if (id == null || id.isEmpty()) return; // antrean penuh: coba lagi nanti
-        autoUsageAttempted.addAll(batch);
-        autoUsageJobId = id;
-        pollJobStatus(id);
     }
 
     private void pinShortcut(int slot) {

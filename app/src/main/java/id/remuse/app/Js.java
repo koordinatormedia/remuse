@@ -412,219 +412,349 @@ public final class Js {
     }
 
     /**
-     * Satu langkah probe usage (v1.12.0, pelajaran clean-room bedah
-     * Musenatix v1.1.2): panel/dialog diprioritaskan, kandidat dinilai
-     * skor sinyal, innerText kosong/<50 jatuh ke textContent, token
-     * ekstra dicari dengan scroll panel+halaman ke bawah lalu baca
-     * ulang tick berikutnya, navigasi dwibahasa Settings/Pengaturan -
-     * General/Umum - Usage/Penggunaan dengan cooldown anti-klik-dobel
-     * (state di window), dialog pengganggu ditutup.
+     * Observer kuota v1.1.6 — pola RH Tech muse-multi diikuti persis
+     * (rencana KUOTA-ANALISIS-MENDALAM.md): dibaca di halaman akun
+     * yang sedang hidup, bukan job antre ke slot dingin. Injeksi di
+     * onPageFinished halaman muse.ai; sync awal 1,4 dtk; tab hangat
+     * dibuka lagi sync langsung (onResume); sesudah request chat
+     * sync 2,2 dtk. Action id dari script halaman aktif
+     * (cache:'force-cache', regex 40-42 hex) lalu fallback tunggal
+     * 406cd... tidak di-cache persisten. POST pathname aktif lalu
+     * '/', body selalu [{includeAgreement:false}]. Parse RSC
+     * termasuk usageRowValueLabel/topupRowValueLabel/statusSubtitle.
+     * Tangkap pasif fetch aplikasi sendiri + MutationObserver DOM.
+     * Satu-satunya adaptasi: label DOM Bahasa Indonesia di samping
+     * Inggris (UI pengguna berbahasa Indonesia), dinyatakan di
+     * komentar extractDomUsage. Hasil lewat
+     * RemuseBridge.onUsageParsed/onUsageSyncFailed; kegagalan selalu
+     * dilaporkan dengan alasan persis (http/no-subscription/network
+     * + endpoint + dom) agar detail tidak membeku seperti job lama.
      */
-    public static String usageStep(int tick) { return usageStep(tick, ""); }
-    public static String usageStep(int tick, String token) {
-        return bcPrelude(token) +
-        "(function(){var o={step:'usage',tick:" + tick + ",text:'',clicked:'',score:0,extra:false,scrolled:false,panel:false,src:'inner',url:location.href};try{" +
-        "function txt(el){if(!el)return '';var t=el.innerText||'';if(t.trim().length<50){var c=el.textContent||'';if(c.trim().length>t.trim().length){o.src='text';return c;}}return t;}" +
-        "function score(t){var low=t.toLowerCase();var sc=0;" +
-        "if(/usage|penggunaan|pemakaian|sisa token|batas mingguan|weekly limit/.test(low))sc++;" +
-        "if(/plan|paket|premium/.test(low))sc++;" +
-        "if(/[0-9]+(?:[.,][0-9]+)?\\s*%/.test(low))sc++;" +
-        "if(/reset|mingguan|weekly/.test(low))sc++;" +
-        "if(/additional token|extra token|bonus token|token tambahan|token ekstra|saldo|kredit token|kuota tambahan/.test(low))sc++;" +
-        "if(/tokens left|token tersisa|tersisa|remaining/.test(low))sc++;" +
-        "if(/never expires|tidak kedaluwarsa|berlaku selamanya|expires|kedaluwarsa/.test(low))sc++;" +
-        "if(low.indexOf('token')>=0)sc++;return sc;}" +
-        "function hasExtra(t){return /additional token|extra token|bonus token|token tambahan|token ekstra|token bonus|token kredit|token cadangan|saldo token|saldo kredit|kuota tambahan|kredit token/i.test(t);}" +
-        // Kandidat: panel/dialog dulu, lalu jendela sekitar kepala usage di halaman.
-        "var cands=[];var panels=document.querySelectorAll('[role=\"dialog\"],[role=\"menu\"],[role=\"alertdialog\"],[aria-modal=\"true\"],dialog');" +
-        "for(var i=0;i<panels.length;i++){var pt=txt(panels[i]);if(pt.trim().length>20)cands.push({t:pt,panel:true,el:panels[i]});}" +
-        "var bodyT=txt(document.body);var blow=bodyT.toLowerCase();" +
-        "var heads=['usage','penggunaan','pemakaian','weekly limit','batas mingguan','additional token','token tambahan'];" +
-        "for(var h=0;h<heads.length;h++){var idx=blow.indexOf(heads[h]);if(idx>=0){cands.push({t:bodyT.substring(Math.max(0,idx-300),idx+3700),panel:false,el:null});break;}}" +
-        "if(bodyT.trim())cands.push({t:bodyT.substring(0,12000),panel:false,el:null});" +
-        "var best=null;for(var c=0;c<cands.length;c++){var sc=score(cands[c].t)+(cands[c].panel?2:0);" +
-        "if(!best||sc>best.sc)best={t:cands[c].t,sc:sc,panel:cands[c].panel,el:cands[c].el};}" +
-        "if(best){o.text=best.t.substring(0,12000);o.score=best.sc;o.panel=best.panel;o.extra=hasExtra(best.t);}" +
-        "var now=Date.now();window.__mkUsage=window.__mkUsage||{last:0,scrolled:false};" +
-        // Ekstra belum terlihat: scroll panel+halaman ke bawah sekali, baca ulang tick berikut.
-        "if(o.score>=3&&!o.extra&&!window.__mkUsage.scrolled){" +
-        "window.__mkUsage.scrolled=true;o.scrolled=true;" +
-        "try{if(best&&best.el)best.el.scrollTop=best.el.scrollHeight;}catch(e){}" +
-        "try{window.scrollTo(0,document.documentElement.scrollHeight);}catch(e){}" +
-        "var scs=document.querySelectorAll('div,section,main');for(var q=0;q<scs.length;q++){" +
-        "if(scs[q].scrollHeight>scs[q].clientHeight+200&&scs[q].clientHeight>200)scs[q].scrollTop=scs[q].scrollHeight;}}" +
-        "else if(o.score<3&&now-window.__mkUsage.last>1800){" +
-        // Tutup dialog pengganggu (tanpa sinyal usage) sebelum navigasi.
-        "var closed=false;for(var d=0;d<panels.length;d++){if(score(txt(panels[d]))<2){" +
-        "var cb=panels[d].querySelector('button[aria-label*=\"lose\" i],button[aria-label*=\"utup\" i]');" +
-        "if(cb){cb.click();closed=true;o.clicked='close-dialog';break;}}}" +
-        "if(!closed){" +
-        "function clickBy(words){var els=document.querySelectorAll('button,a,[role=\"button\"],[role=\"menuitem\"],[role=\"tab\"]');" +
-        "var pick=null,pickWord='',pickLen=1e9;" +
-        "for(var i=0;i<els.length;i++){var lab=BC.norm(((els[i].getAttribute&&els[i].getAttribute('aria-label'))||'')+' '+((els[i].textContent||'').trim())).toLowerCase();" +
-        "if(!lab||lab.length>60)continue;" +
-        "for(var w=0;w<words.length;w++){var exact=lab===words[w]||lab.indexOf(words[w]+' ')===0||lab.indexOf(words[w]+':')===0;" +
-        "if(exact&&lab.length<pickLen){var r=els[i].getBoundingClientRect();" +
-        "if(r.width>0&&r.height>0&&BC.vis(els[i])){pick=els[i];pickWord=words[w];pickLen=lab.length;}}}}" +
-        "if(pick){try{pick.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));}catch(e){}" +
-        "try{pick.dispatchEvent(new MouseEvent('mousedown',{bubbles:true}));}catch(e){}" +
-        "pick.click();return pickWord;}return '';}" +
-        "o.clicked=clickBy(['usage','penggunaan','pemakaian'])||clickBy(['general','umum'])" +
-        "||clickBy(['settings','pengaturan'])||clickBy(['menu','profile','profil','account','akun']);}" +
-        "if(o.clicked)window.__mkUsage.last=now;}" +
-        "}catch(e){o.err=''+e;}return BC.report(o);})()";
-    }
+    public static final String USAGE_OBSERVER_JS =
+        "(function() {\n" +
+        "  if (!/(^|\\.)muse\\.ai$/i.test(location.hostname || '')) return;\n" +
+        "\n" +
+        "  var FALLBACK_SUB_ACTION_ID = '406cd44441421b58cea8309747129141947de9f499';\n" +
+        "\n" +
+        "  function parseSubscriptionObject(sub) {\n" +
+        "    if (!sub || typeof sub !== 'object') return null;\n" +
+        "    var usage = sub.usage || {};\n" +
+        "    var weeklyPct = typeof usage.percentUsed === 'number' ? Math.round(usage.percentUsed) : null;\n" +
+        "    if (weeklyPct === null && typeof sub.usageRowValueLabel === 'string') {\n" +
+        "      var wm = sub.usageRowValueLabel.match(/(\\d{1,3})\\s*%/);\n" +
+        "      if (wm) weeklyPct = parseInt(wm[1], 10);\n" +
+        "    }\n" +
+        "\n" +
+        "    var resetText = '';\n" +
+        "    if (typeof sub.statusSubtitle === 'string' && sub.statusSubtitle.trim()) {\n" +
+        "      resetText = sub.statusSubtitle\n" +
+        "        .replace(/^weekly\\s+limit\\s+resets?(?:\\s+on)?\\s+/i, '')\n" +
+        "        .replace(/^batas\\s+mingguan\\s+(?:diatur\\s+ulang|reset)(?:\\s+pada)?\\s+/i, '')\n" +
+        "        .replace(/^resets?(?:\\s+on)?\\s+/i, '')\n" +
+        "        .replace(/^diatur\\s+ulang(?:\\s+pada)?\\s+/i, '')\n" +
+        "        .trim();\n" +
+        "    } else if (typeof usage.resetsAt === 'number' && usage.resetsAt > 0) {\n" +
+        "      try {\n" +
+        "        var d = new Date(usage.resetsAt * 1000);\n" +
+        "        resetText = d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });\n" +
+        "      } catch (e) {}\n" +
+        "    }\n" +
+        "\n" +
+        "    var planName = '';\n" +
+        "    if (typeof sub.usageRowLabel === 'string' && sub.usageRowLabel.trim()) {\n" +
+        "      planName = sub.usageRowLabel.trim();\n" +
+        "    } else if (sub.tier && typeof sub.tier.name === 'string') {\n" +
+        "      planName = sub.tier.name.trim();\n" +
+        "    }\n" +
+        "\n" +
+        "    var addPct = null;\n" +
+        "    var addLeft = '';\n" +
+        "    if (typeof sub.topupRowValueLabel === 'string' && sub.topupRowValueLabel.trim()) {\n" +
+        "      var am = sub.topupRowValueLabel.match(/(\\d{1,3})\\s*%\\s*(?:used|digunakan|terpakai)(?:\\s*\\(([^)]+)\\))?/i);\n" +
+        "      if (am) {\n" +
+        "        addPct = parseInt(am[1], 10);\n" +
+        "        if (am[2]) addLeft = am[2].trim();\n" +
+        "      } else {\n" +
+        "        addLeft = sub.topupRowValueLabel.trim();\n" +
+        "      }\n" +
+        "    }\n" +
+        "    if (addPct === null && typeof sub.topupTotal === 'number' && sub.topupTotal > 0 && typeof sub.topupBalance === 'number') {\n" +
+        "      addPct = Math.max(0, Math.min(100, Math.round((1 - (sub.topupBalance / sub.topupTotal)) * 100)));\n" +
+        "    }\n" +
+        "    if (!addLeft && typeof sub.topupBalance === 'number' && sub.topupBalance > 0) {\n" +
+        "      addLeft = String(Math.round(sub.topupBalance));\n" +
+        "    }\n" +
+        "    var addPermanent = !!(\n" +
+        "      (typeof sub.topupTotal === 'number' && sub.topupTotal > 0) ||\n" +
+        "      (typeof sub.topupBalance === 'number' && sub.topupBalance > 0) ||\n" +
+        "      (typeof sub.topupRowLabel === 'string' && sub.topupRowLabel.trim())\n" +
+        "    );\n" +
+        "\n" +
+        "    if (weeklyPct === null && addPct === null) return null;\n" +
+        "    return {\n" +
+        "      planName: planName,\n" +
+        "      weeklyUsedPercent: weeklyPct,\n" +
+        "      weeklyResetText: resetText,\n" +
+        "      additionalUsedPercent: addPct,\n" +
+        "      additionalLeftText: addLeft,\n" +
+        "      additionalPermanent: addPermanent\n" +
+        "    };\n" +
+        "  }\n" +
+        "\n" +
+        "  function parseRscText(text) {\n" +
+        "    if (!text || text.indexOf('\"subscription\"') === -1) return null;\n" +
+        "    var lines = text.split(/\\r?\\n/);\n" +
+        "    for (var i = 0; i < lines.length; i++) {\n" +
+        "      var line = lines[i].trim();\n" +
+        "      var colonIdx = line.indexOf(':');\n" +
+        "      var jsonPart = colonIdx > 0 && colonIdx <= 4 ? line.slice(colonIdx + 1) : line;\n" +
+        "      if (jsonPart.charAt(0) !== '{') continue;\n" +
+        "      try {\n" +
+        "        var parsed = JSON.parse(jsonPart);\n" +
+        "        if (parsed && parsed.subscription) {\n" +
+        "          return parseSubscriptionObject(parsed.subscription);\n" +
+        "        }\n" +
+        "      } catch (e) {}\n" +
+        "    }\n" +
+        "    return null;\n" +
+        "  }\n" +
+        "\n" +
+        "  // Adaptasi satu-satunya dari pola referensi: label DOM Bahasa\n" +
+        "  // Indonesia (\"Penggunaan\", \"% digunakan\", \"Token tambahan\",\n" +
+        "  // \"Batas mingguan diatur ulang pada ...\", \"tidak pernah\n" +
+        "  // kedaluwarsa\") di samping label Inggris referensi, karena UI\n" +
+        "  // muse.ai pengguna berbahasa Indonesia.\n" +
+        "  function extractDomUsage() {\n" +
+        "    var body = document.body;\n" +
+        "    if (!body) return null;\n" +
+        "    var rawText = body.innerText || '';\n" +
+        "    if (!rawText || (rawText.indexOf('% used') === -1 && rawText.indexOf('% digunakan') === -1\n" +
+        "        && rawText.indexOf('Weekly limit') === -1 && rawText.indexOf('Batas mingguan') === -1)) {\n" +
+        "      return null;\n" +
+        "    }\n" +
+        "\n" +
+        "    var lines = rawText.split(/\\r?\\n/).map(function(s) { return s.trim(); }).filter(Boolean);\n" +
+        "    var usageIdx = -1;\n" +
+        "    for (var i = 0; i < lines.length; i++) {\n" +
+        "      if (/^(usage|penggunaan|pemakaian)$/i.test(lines[i])) {\n" +
+        "        usageIdx = i;\n" +
+        "        break;\n" +
+        "      }\n" +
+        "    }\n" +
+        "\n" +
+        "    var slice = usageIdx >= 0 ? lines.slice(usageIdx + 1, usageIdx + 24) : lines;\n" +
+        "    var endIdx = slice.length;\n" +
+        "    for (var j = 0; j < slice.length; j++) {\n" +
+        "      if (/^(language|bahasa|appearance|tampilan|meta account|akun meta|redeem invite code)$/i.test(slice[j])) {\n" +
+        "        endIdx = j;\n" +
+        "        break;\n" +
+        "      }\n" +
+        "    }\n" +
+        "    var block = slice.slice(0, endIdx);\n" +
+        "    var addIdx = -1;\n" +
+        "    for (var k = 0; k < block.length; k++) {\n" +
+        "      if (/additional\\s+tokens|token\\s+tambahan/i.test(block[k])) {\n" +
+        "        addIdx = k;\n" +
+        "        break;\n" +
+        "      }\n" +
+        "    }\n" +
+        "\n" +
+        "    var weeklyLines = addIdx >= 0 ? block.slice(0, addIdx) : block;\n" +
+        "    var addLines = addIdx >= 0 ? block.slice(addIdx) : [];\n" +
+        "\n" +
+        "    var weeklyText = weeklyLines.join('\\n');\n" +
+        "    var addText = addLines.join('\\n');\n" +
+        "\n" +
+        "    var weeklyPctMatch = weeklyText.match(/(\\d{1,3})\\s*%\\s*(?:used|digunakan|terpakai)/i);\n" +
+        "    var weeklyResetMatch = weeklyText.match(/weekly\\s+limit\\s+resets?(?:\\s+on)?\\s+([^\\n]+)/i)\n" +
+        "      || weeklyText.match(/batas\\s+mingguan\\s+(?:diatur\\s+ulang|reset)(?:\\s+pada)?\\s+([^\\n]+)/i);\n" +
+        "    var planName = '';\n" +
+        "    for (var p = 0; p < weeklyLines.length; p++) {\n" +
+        "      var line = weeklyLines[p];\n" +
+        "      if (/%|\\bweekly\\b|\\bmingguan\\b|\\bupgrade\\b|\\bnever expires\\b|\\btidak pernah kedaluwarsa\\b/i.test(line)) continue;\n" +
+        "      if (line.length >= 2 && line.length <= 36) {\n" +
+        "        planName = line;\n" +
+        "        break;\n" +
+        "      }\n" +
+        "    }\n" +
+        "\n" +
+        "    var addPctMatch = addText.match(/(\\d{1,3})\\s*%\\s*(?:used|digunakan|terpakai)(?:\\s*\\(([^)]+)\\))?/i);\n" +
+        "    var addLeftMatch = addText.match(/\\(([^)]*(?:left|tokens|sisa|token)[^)]*)\\)/i);\n" +
+        "    var addPermanent = /never\\s+expires|tidak\\s+pernah\\s+kedaluwarsa/i.test(addText);\n" +
+        "\n" +
+        "    var weeklyPct = weeklyPctMatch ? parseInt(weeklyPctMatch[1], 10) : null;\n" +
+        "    var addPct = addPctMatch ? parseInt(addPctMatch[1], 10) : null;\n" +
+        "    if (weeklyPct === null && addPct === null) return null;\n" +
+        "\n" +
+        "    return {\n" +
+        "      planName: planName,\n" +
+        "      weeklyUsedPercent: weeklyPct,\n" +
+        "      weeklyResetText: weeklyResetMatch ? weeklyResetMatch[1].trim() : '',\n" +
+        "      additionalUsedPercent: addPct,\n" +
+        "      additionalLeftText: addPctMatch && addPctMatch[2]\n" +
+        "        ? addPctMatch[2].trim()\n" +
+        "        : (addLeftMatch ? addLeftMatch[1].trim() : ''),\n" +
+        "      additionalPermanent: addPermanent\n" +
+        "    };\n" +
+        "  }\n" +
+        "\n" +
+        "  function emitQuota(parsed, isManual, source) {\n" +
+        "    if (!parsed) return false;\n" +
+        "    var key = JSON.stringify(parsed);\n" +
+        "    if (isManual || window.__remuseLastUsagePayload !== key) {\n" +
+        "      window.__remuseLastUsagePayload = key;\n" +
+        "      if (window.RemuseBridge && window.RemuseBridge.onUsageParsed) {\n" +
+        "        window.RemuseBridge.onUsageParsed(key, !!isManual, source || 'data');\n" +
+        "      }\n" +
+        "    }\n" +
+        "    return true;\n" +
+        "  }\n" +
+        "\n" +
+        "  async function resolveSubscriptionActionId() {\n" +
+        "    if (window.__remuseSubActionId) return window.__remuseSubActionId;\n" +
+        "    try {\n" +
+        "      var scripts = document.querySelectorAll('script[src*=\"/_next/static/\"]');\n" +
+        "      for (var i = 0; i < scripts.length; i++) {\n" +
+        "        var src = scripts[i].src;\n" +
+        "        if (!src) continue;\n" +
+        "        try {\n" +
+        "          var res = await window.__remuseRawFetch(src, { cache: 'force-cache' });\n" +
+        "          var txt = await res.text();\n" +
+        "          var m = txt.match(/[\"']([0-9a-f]{40,42})[\"'][^;\\n]{0,120}\"fetchSubscriptionAction\"/);\n" +
+        "          if (m && m[1]) {\n" +
+        "            window.__remuseSubActionId = m[1];\n" +
+        "            return m[1];\n" +
+        "          }\n" +
+        "        } catch (e) {}\n" +
+        "      }\n" +
+        "    } catch (e) {}\n" +
+        "    return FALLBACK_SUB_ACTION_ID;\n" +
+        "  }\n" +
+        "\n" +
+        "  async function fetchQuotaDirect(isManual) {\n" +
+        "    if (window.__remuseQuotaFetching) {\n" +
+        "      // Sync manual yang datang selagi sync otomatis berjalan tidak\n" +
+        "      // boleh dilaporkan gagal: antrekan satu putaran lagi.\n" +
+        "      if (isManual) window.__remuseQuotaPendingManual = true;\n" +
+        "      return false;\n" +
+        "    }\n" +
+        "    window.__remuseQuotaFetching = true;\n" +
+        "    var lastReason = 'no-subscription';\n" +
+        "    try {\n" +
+        "      var actionId = await resolveSubscriptionActionId();\n" +
+        "      var endpoints = [location.pathname || '/', '/'];\n" +
+        "      for (var ei = 0; ei < endpoints.length; ei++) {\n" +
+        "        try {\n" +
+        "          var res = await window.__remuseRawFetch(endpoints[ei], {\n" +
+        "            method: 'POST',\n" +
+        "            credentials: 'include',\n" +
+        "            headers: {\n" +
+        "              'Accept': 'text/x-component',\n" +
+        "              'Content-Type': 'text/plain;charset=UTF-8',\n" +
+        "              'Next-Action': actionId\n" +
+        "            },\n" +
+        "            body: JSON.stringify([{ includeAgreement: false }])\n" +
+        "          });\n" +
+        "          if (res && res.ok) {\n" +
+        "            var txt = await res.text();\n" +
+        "            var parsed = parseRscText(txt);\n" +
+        "            if (parsed) {\n" +
+        "              return emitQuota(parsed, isManual, 'data');\n" +
+        "            }\n" +
+        "            lastReason = 'no-subscription@' + endpoints[ei];\n" +
+        "          } else {\n" +
+        "            lastReason = 'http-' + (res ? res.status : 0) + '@' + endpoints[ei];\n" +
+        "          }\n" +
+        "        } catch (e) {\n" +
+        "          lastReason = 'network@' + endpoints[ei] + ':' + String(e && e.message || e || 'error').slice(0, 80);\n" +
+        "        }\n" +
+        "      }\n" +
+        "    } catch (e) {\n" +
+        "      lastReason = 'error:' + String(e && e.message || e || 'error').slice(0, 80);\n" +
+        "    } finally {\n" +
+        "      window.__remuseQuotaFetching = false;\n" +
+        "      window.__remuseQuotaLastReason = lastReason;\n" +
+        "      if (window.__remuseQuotaPendingManual) {\n" +
+        "        window.__remuseQuotaPendingManual = false;\n" +
+        "        setTimeout(function() { window.__remuseSyncUsageNow(true); }, 300);\n" +
+        "      }\n" +
+        "    }\n" +
+        "    return false;\n" +
+        "  }\n" +
+        "\n" +
+        "  window.__remuseSyncUsageNow = async function(isManual) {\n" +
+        "    var ok = await fetchQuotaDirect(isManual);\n" +
+        "    if (!ok && window.__remuseQuotaFetching) return true; // putaran manual menyusul\n" +
+        "    if (!ok) {\n" +
+        "      var domParsed = extractDomUsage();\n" +
+        "      ok = emitQuota(domParsed, isManual, 'ui');\n" +
+        "    }\n" +
+        "    if (!ok && window.RemuseBridge && window.RemuseBridge.onUsageSyncFailed) {\n" +
+        "      // Kegagalan selalu dilaporkan dengan alasan persis agar sisi\n" +
+        "      // Java menulis detail + waktu percobaan (tidak membeku lama).\n" +
+        "      window.RemuseBridge.onUsageSyncFailed(\n" +
+        "        (window.__remuseQuotaLastReason || 'no-subscription') + ';dom', !!isManual);\n" +
+        "    }\n" +
+        "    return ok;\n" +
+        "  };\n" +
+        "\n" +
+        "  if (!window.__remuseRawFetch) {\n" +
+        "    window.__remuseRawFetch = window.fetch.bind(window);\n" +
+        "    window.fetch = async function() {\n" +
+        "      var args = arguments;\n" +
+        "      var url = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url) || '';\n" +
+        "      var res = await window.__remuseRawFetch.apply(window, args);\n" +
+        "      try {\n" +
+        "        if (url && (url === '/' || url.indexOf('muse.ai/') !== -1) && url.indexOf('/api/falco') === -1) {\n" +
+        "          var clone = res.clone();\n" +
+        "          clone.text().then(function(txt) {\n" +
+        "            var subParsed = parseRscText(txt);\n" +
+        "            if (subParsed) {\n" +
+        "              emitQuota(subParsed, false, 'data');\n" +
+        "            } else if (/\\/api\\/hatch\\/.*(chat|message|run|agent|stream)/i.test(url)) {\n" +
+        "              if (window.__remusePostChatTimer) clearTimeout(window.__remusePostChatTimer);\n" +
+        "              window.__remusePostChatTimer = setTimeout(function() {\n" +
+        "                window.__remuseSyncUsageNow(false);\n" +
+        "              }, 2200);\n" +
+        "            }\n" +
+        "          }).catch(function() {});\n" +
+        "        }\n" +
+        "      } catch (e) {}\n" +
+        "      return res;\n" +
+        "    };\n" +
+        "  }\n" +
+        "\n" +
+        "  if (!window.__remuseUsageObserverInstalled) {\n" +
+        "    window.__remuseUsageObserverInstalled = true;\n" +
+        "    var timer = null;\n" +
+        "    var observer = new MutationObserver(function() {\n" +
+        "      if (timer) clearTimeout(timer);\n" +
+        "      timer = setTimeout(function() {\n" +
+        "        var domParsed = extractDomUsage();\n" +
+        "        if (domParsed) emitQuota(domParsed, false, 'ui');\n" +
+        "      }, 500);\n" +
+        "    });\n" +
+        "    if (document.body) {\n" +
+        "      observer.observe(document.body, { childList: true, subtree: true, characterData: true });\n" +
+        "    }\n" +
+        "  }\n" +
+        "\n" +
+        "  // Auto-sync sekali sesaat sesudah halaman dimuat, tanpa membuka\n" +
+        "  // panel Umum/Penggunaan.\n" +
+        "  if (!window.__remuseInitialSyncScheduled) {\n" +
+        "    window.__remuseInitialSyncScheduled = true;\n" +
+        "    setTimeout(function() {\n" +
+        "      window.__remuseSyncUsageNow(false);\n" +
+        "    }, 1400);\n" +
+        "  }\n" +
+        "})();";
 
-    /**
-     * Pembaca kuota jalur DATA (v1.1.3, pola dipelajari dari catatan
-     * studi repo multi-akun; kode ditulis sendiri): JS di dalam
-     * WebView slot POST Server Action Next.js fetchSubscriptionAction
-     * ke muse.ai dengan credentials include (cookie slot ikut,
-     * tanpa ekstrak cookie), parse respons RSC subscription.usage
-     * {percentUsed,resetsAt} + topupBalance/topupTotal. Action id
-     * dari cache Store bila ada; bila gagal/tidak ada, dicari
-     * otomatis dari bundle /_next/static/*.js (script halaman +
-     * HTML beranda, maks 24 berkas, 4 sejajar; kandidat kuat
-     * createServerReference didahulukan, maks 4 dicoba berurutan).
-     * Hasil async disimpan di window.__remuseUsageData (dipoll
-     * usageDataPoll lewat ValueCallback) dan dilaporkan lewat
-     * bridge bila terlihat. Gagal -> pemanggil jatuh ke usageStep.
-     */
-    public static String usageData(String token, String cachedActionId) {
-        return bcPrelude(token) +
-        "(function(){" +
-        "var CACHED=" + quote(cachedActionId == null ? "" : cachedActionId) + ";" +
-        "var o={step:'usage-data',ok:false,reason:'',actionId:''};" +
-        "function done(r){try{window.__remuseUsageData={token:BC_TOKEN,result:r};}catch(e){}" +
-        "try{BC.report(r);}catch(e){}}" +
-        "function fail(reason){o.ok=false;o.reason=reason;done(o);}" +
-        "function validId(id){return typeof id==='string'&&/^[a-f0-9]{32,64}$/i.test(id);}" +
-        "function withTimeout(p,ms){var t=null;var q=new Promise(function(_,rej){" +
-        "t=setTimeout(function(){rej(new Error('timeout'));},ms);});" +
-        "return Promise.race([p,q]).then(function(v){clearTimeout(t);return v;}," +
-        "function(e){clearTimeout(t);throw e;});}" +
-        "function fetchText(url,opts,ms){" +
-        "var ctl=null;try{ctl=new AbortController();}catch(e){}" +
-        "var oo={};for(var k in opts)oo[k]=opts[k];" +
-        "oo.credentials='include';if(ctl)oo.signal=ctl.signal;" +
-        "var timer=ctl?setTimeout(function(){try{ctl.abort();}catch(e){}},ms):null;" +
-        "return withTimeout(fetch(url,oo),ms+1000).then(function(r){" +
-        "return r.text().then(function(t){if(timer)clearTimeout(timer);" +
-        "return {status:r.status,text:t};});}).catch(function(e){" +
-        "if(timer)clearTimeout(timer);throw e;});}" +
-        "function findSub(v,depth,found){" +
-        "if(!v||typeof v!=='object'||depth>12)return;" +
-        "if(found.done&&found.balance!==undefined&&found.total!==undefined)return;" +
-        "if(Array.isArray(v)){for(var i=0;i<v.length;i++)findSub(v[i],depth+1,found);return;}" +
-        "if(typeof v.topupBalance==='number'&&found.balance===undefined)found.balance=v.topupBalance;" +
-        "if(typeof v.topupTotal==='number'&&found.total===undefined)found.total=v.topupTotal;" +
-        "var u=v.usage;" +
-        "if(!found.done&&u&&typeof u==='object'&&(typeof u.percentUsed==='number'" +
-        "||typeof u.resetsAt==='string'||typeof u.resetsAt==='number')){" +
-        "found.weekly=(typeof u.percentUsed==='number')?u.percentUsed:-1;" +
-        "found.resetsAt=(u.resetsAt===undefined||u.resetsAt===null)?'':String(u.resetsAt);" +
-        "if(typeof v.topupBalance==='number')found.balance=v.topupBalance;" +
-        "if(typeof v.topupTotal==='number')found.total=v.topupTotal;" +
-        "if(typeof u.topupBalance==='number')found.balance=u.topupBalance;" +
-        "if(typeof u.topupTotal==='number')found.total=u.topupTotal;" +
-        "var lab=v.planName||v.plan||v.tier||v.label||u.planName||u.plan||'';" +
-        "if(typeof lab==='string'&&lab.length<=40)found.plan=lab;" +
-        "found.done=true;}" +
-        "for(var key in v)findSub(v[key],depth+1,found);}" +
-        "function parseRsc(text){" +
-        "var found={done:false,weekly:-1,resetsAt:'',plan:''};" +
-        "var lines=String(text||'').split('\\n');" +
-        "for(var i=0;i<lines.length&&i<300;i++){" +
-        "if(found.done&&found.balance!==undefined&&found.total!==undefined)break;" +
-        "var line=lines[i];var a=line.indexOf('{');var b=line.indexOf('[');" +
-        "var start=(a<0)?b:((b<0)?a:Math.min(a,b));if(start<0)continue;" +
-        "try{findSub(JSON.parse(line.substring(start)),0,found);}catch(e){}}" +
-        "if(!found.done){" +
-        "try{findSub(JSON.parse(String(text||'')),0,found);}catch(e){}}" +
-        "return found;}" +
-        "function postAction(id){" +
-        "return fetchText(location.origin+'/',{method:'POST'," +
-        "headers:{'Next-Action':id,'Accept':'text/x-component'," +
-        "'Content-Type':'text/plain;charset=UTF-8'}," +
-        "body:JSON.stringify([{includeAgreement:!!window.__remuseAgree}])},9000).then(function(r){" +
-        "o.httpStatus=r.status;" +
-        "if(r.status<200||r.status>=300)throw new Error('http-'+r.status);" +
-        "var f=parseRsc(r.text);" +
-        "if(!f.done&&!window.__remuseAgree){window.__remuseAgree=true;return postAction(id);}" +
-        "if(!f.done)throw new Error('no-subscription');" +
-        "o.ok=true;o.reason='';o.actionId=id;o.weeklyUsedPct=f.weekly;" +
-        "o.resetsAt=f.resetsAt;o.plan=f.plan||'';" +
-        "if(f.balance!==undefined)o.topupBalance=f.balance;" +
-        "if(f.total!==undefined)o.topupTotal=f.total;" +
-        "return o;});}" +
-        "function idNearName(js){" +
-        "var exact=js.match(/createServerReference\\s*\\)\\s*\\(\\s*[\"']([a-f0-9]{32,64})[\"'][^)]{0,200}[\"']fetchSubscriptionAction[\"']/i);" +
-        "if(exact&&validId(exact[1]))return {id:exact[1],strong:true};" +
-        "var name='fetchSubscriptionAction';var idx=js.indexOf(name);" +
-        "while(idx>=0){" +
-        "var from=Math.max(0,idx-700);" +
-        "var win=js.substring(from,Math.min(js.length,idx+700));" +
-        "var m=win.match(/createServerReference\\s*\\)?\\s*\\(\\s*[\"']([a-f0-9]{32,64})[\"']/i);" +
-        "if(m&&validId(m[1]))return {id:m[1],strong:true};" +
-        "var all=win.match(/[\"']([a-f0-9]{32,64})[\"']/gi);" +
-        "if(all){for(var i=0;i<all.length;i++){" +
-        "var cand=all[i].replace(/[\"']/g,'');" +
-        "if(validId(cand))return {id:cand,strong:false};}}" +
-        "idx=js.indexOf(name,idx+name.length);}" +
-        "return null;}" +
-        "function bundleUrls(){" +
-        "var seen={};var urls=[];" +
-        "function add(u){if(!u)return;try{u=new URL(u,location.origin).href;}catch(e){return;}" +
-        "if(u.indexOf('/_next/static/')<0||u.indexOf('.js')<0)return;" +
-        "if(!seen[u]){seen[u]=1;urls.push(u);}}" +
-        "try{var scripts=document.querySelectorAll('script[src],link[href]');" +
-        "for(var i=0;i<scripts.length;i++)add(scripts[i].src||scripts[i].href);}catch(e){}" +
-        "return fetchText(location.origin+'/',{method:'GET'," +
-        "headers:{'Accept':'text/html'}},7000).then(function(r){" +
-        "var html=String(r.text||'').replace(/\\\\u002f/gi,'/').replace(/\\\\\\//g,'/');" +
-        "var m=html.match(/\\/_next\\/static\\/[^\\s\"'<>\\\\]+\\.js/g);" +
-        "if(m)for(var j=0;j<m.length;j++)add(m[j]);" +
-        "return urls.slice(0,24);}).catch(function(){return urls.slice(0,24);});}" +
-        "function discover(){" +
-        "return bundleUrls().then(function(urls){" +
-        "var pos=0;var strong=[];var weak=[];" +
-        "function addCand(c){if(!c||c.id===CACHED)return;" +
-        "var list=c.strong?strong:weak;" +
-        "if(list.indexOf(c.id)<0&&strong.indexOf(c.id)<0&&weak.indexOf(c.id)<0)list.push(c.id);}" +
-        "function batch(){" +
-        "if(pos>=urls.length||strong.length)return Promise.resolve(" +
-        "strong.concat(weak).slice(0,4));" +
-        "var part=urls.slice(pos,pos+4);pos+=4;" +
-        "return Promise.all(part.map(function(u){" +
-        "return fetchText(u,{method:'GET'},7000).then(function(r){" +
-        "return (r.status>=200&&r.status<300)?idNearName(r.text):null;})" +
-        ".catch(function(){return null;});})).then(function(cands){" +
-        "for(var i=0;i<cands.length;i++)addCand(cands[i]);" +
-        "return batch();});}" +
-        "return batch();});}" +
-        "function tryCandidates(ids){" +
-        "if(!ids.length)return Promise.reject(new Error('no-action-id'));" +
-        "return postAction(ids[0]).catch(function(e){" +
-        "if(ids.length<2)throw e;return tryCandidates(ids.slice(1));});}" +
-        "try{" +
-        "if(!/(^|\\.)muse\\.ai$/i.test(location.hostname||'')){fail('bukan-muse');return '';}" +
-        "var FALLBACK=['406cd44441421b58cea8309747129141947de9f499'," +
-        "'40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63'];" +
-        "var firstIds=(validId(CACHED)?[CACHED]:[]).concat(FALLBACK);" +
-        "tryCandidates(firstIds).then(function(r){done(r);}).catch(function(e1){" +
-        "discover().then(function(ids){" +
-        "if(!ids.length){fail(String(e1&&e1.message||e1||'no-action-id'));return;}" +
-        "return tryCandidates(ids).then(function(r){done(r);});" +
-        "}).catch(function(e2){fail(String(e2&&e2.message||e2||'gagal'));});});" +
-        "}catch(e){fail('error');}" +
-        "return '';})()";
-    }
-
-    /** Poll hasil usageData async; "" bila belum selesai. */
-    public static String usageDataPoll(String token) {
-        return bcPrelude(token) +
-        "(function(){var r=window.__remuseUsageData;" +
-        "if(r&&r.token===BC_TOKEN)return BC.report(r.result);return '';})()";
+    /** Sync kuota sekarang di halaman hidup ini (pola scanUsageNow
+     *  referensi: reinjeksi observer dulu, lalu panggil sync-nya). */
+    public static String usageSyncNow(boolean manual) {
+        return USAGE_OBSERVER_JS
+                + ";window.__remuseSyncUsageNow && window.__remuseSyncUsageNow("
+                + (manual ? "true" : "false") + ");";
     }
 
     // --- v1.4.0 lampiran gambar: base64 dikirim per potongan, dibangun jadi File,

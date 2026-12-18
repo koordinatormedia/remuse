@@ -59,7 +59,8 @@ import java.util.concurrent.Executor;
 
 /**
  * Satu slot akun = satu proses + direktori data WebView sendiri.
- * Menangani job tersembunyi: broadcast, talk, usage, ip, export/import cookie.
+ * Menangani job tersembunyi: broadcast, talk, ip, export/import cookie.
+ * Kuota dibaca observer di halaman hidup (v1.1.6), bukan job.
  */
 public abstract class BaseAccountActivity extends Activity {
     public static final String ACTION_CLOSE = "id.remuse.app.CLOSE_SLOT";
@@ -68,6 +69,9 @@ public abstract class BaseAccountActivity extends Activity {
      *  broadcast hanya sinyal kecil (slot+id job) agar tidak kena batas
      *  transaksi intent dan isi pesan tidak ikut intent. */
     public static final String ACTION_JOB = "id.remuse.app.JOB_SLOT";
+    /** v1.1.6: sinyal sinkron kuota ke slot hangat (Sinkronkan semua/
+     *  Audit di Monitor); slot dingin tidak dibuka dari latar. */
+    public static final String ACTION_USAGE_SYNC = "id.remuse.app.USAGE_SYNC_SLOT";
     private static final String UA = "Mozilla/5.0 (Linux; Android 15; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.6834.83 Mobile Safari/537.36";
     private static final String UA_DESKTOP = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36";
     private String ua() { return Store.slotDesktop(this, slot()) ? UA_DESKTOP : UA; }
@@ -137,7 +141,7 @@ public abstract class BaseAccountActivity extends Activity {
     private boolean jobBackgrounded = false; // v1.9.9: sudah dikembalikan ke latar sekali
 
     // state job
-    private String jobMode = ""; // broadcast|talk|usage|ip
+    private String jobMode = ""; // broadcast|talk|ip
     private String jobMessage = "";
     private String jobId = "";
     private int jobPhase = 0;
@@ -169,12 +173,10 @@ public abstract class BaseAccountActivity extends Activity {
     private boolean jobWantReply = false;
     private boolean jobAttachDone = false;
     private long jobDeadline = 0;
-    private int usageTick = 0;
-    // v1.1.3: fase data (Server Action RSC) sebelum cadangan klik UI.
-    private int usageDataTick = 0;
-    private boolean usageDataDone = false;
-    private String usageDataReason = "";
-    private boolean selectorProbed = false; // v1.7.0: probe selector sekali per job usage
+    // v1.1.6: Baca pemakaian manual menunggu halaman akun siap di
+    // depan (pola referensi: dingin dibuka dulu, bukan job latar).
+    private boolean pendingManualUsageSync = false;
+    private boolean selectorProbed = false; // probe selector sekali per muatan halaman
     private final StringBuilder probeLog = new StringBuilder();
     // v1.9.8: watchdog fase berbasis waktu + diagnostik tahap +
     // dedup event bridge/ValueCallback + streak verify.
@@ -364,10 +366,12 @@ public abstract class BaseAccountActivity extends Activity {
                 }
                 else if (ACTION_RESET.equals(i.getAction())) resetSlot();
                 else if (ACTION_JOB.equals(i.getAction())) handleJobBroadcast(i);
+                else if (ACTION_USAGE_SYNC.equals(i.getAction())) syncUsageNow(false);
             }
         };
         IntentFilter f = new IntentFilter();
         f.addAction(ACTION_CLOSE); f.addAction(ACTION_RESET); f.addAction(ACTION_JOB);
+        f.addAction(ACTION_USAGE_SYNC);
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(receiver, f, Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(receiver, f);
 
@@ -503,6 +507,14 @@ public abstract class BaseAccountActivity extends Activity {
         String mode = intent.getStringExtra("job_mode");
         if (mode == null) {
             hiddenJob = false;
+            // v1.1.6 Baca pemakaian manual: akun dibuka di depan;
+            // sync jalan begitu halaman muse.ai siap (onPageFinished)
+            // atau langsung bila tab hangat sudah termuat.
+            if (intent.getBooleanExtra("usage_sync_manual", false)) {
+                if (pageReady && web != null && isMuseUrl(web.getUrl()))
+                    syncUsageNow(true);
+                else pendingManualUsageSync = true;
+            }
             // v1.1.3 Bagikan: antrekan teks/gambar untuk kolom chat
             // slot ini (tanpa auto-kirim); tick yang menunggu halaman
             // siap, PIN terbuka, dan job lain selesai.
@@ -574,6 +586,24 @@ public abstract class BaseAccountActivity extends Activity {
                           String sendMode, int index, int total,
                           String origin, String cancelId) {
         if (mode == null || mode.isEmpty()) return;
+        if ("usage".equals(mode)) {
+            // Job kuota antrean versi lama: jalur job usage dihapus
+            // v1.1.6 (anggaran waktunya tidak muat). Selesaikan jujur
+            // sekarang; kuota terbaca saat halaman akun dibuka.
+            try {
+                JSONObject o = new JSONObject();
+                o.put("job", id == null ? "" : id); o.put("slot", slot());
+                o.put("ok", false);
+                o.put("detail", Store.t(this,
+                        "job kuota lama dibatalkan; kuota terbaca saat akun dibuka",
+                        "legacy quota job cancelled; quota is read when the account opens"));
+                o.put("reply", ""); o.put("clicked", false);
+                o.put("uncertain", false);
+                o.put("at", System.currentTimeMillis());
+                Store.putJson(this, "job_result_" + slot() + ".json", o);
+            } catch (Exception ignored) {}
+            return;
+        }
         jobSendMode = sendMode == null || sendMode.isEmpty()
                 ? Store.sendMode(this) : sendMode;
         jobReliable = Features.reliableForeground(mode, jobSendMode);
@@ -593,7 +623,6 @@ public abstract class BaseAccountActivity extends Activity {
         baselineReply = ""; replyCandidate = ""; replyStablePolls = 0;
         replyPhaseStart = 0; replyFirstTextAt = 0; replyStableLogged = false;
         replyRecoveryStep = 0; replyRecoveryForeground = false;
-        usageTick = 0; usageDataTick = 0; usageDataDone = false; usageDataReason = "";
         selectorProbed = false;
         jobAttach = attach == null ? "" : attach;
         jobWantReply = wantReply;
@@ -608,8 +637,7 @@ public abstract class BaseAccountActivity extends Activity {
                 + " progres=" + (jobIndex + 1) + "/" + jobTotal
                 + (alreadyBackground ? " latar"
                 : coldSend ? " buka-tunggu-siap" : " buka-lalu-kembali"));
-        long budget = "talk".equals(mode) || jobWantReply ? 240_000
-                : "usage".equals(mode) ? 75_000 : 120_000;
+        long budget = "talk".equals(mode) || jobWantReply ? 240_000 : 120_000;
         jobDeadline = System.currentTimeMillis() + budget;
         // Label jujur selama halaman dingin disiapkan di depan.
         writeJobStage(coldSend || jobReliable ? "menyiapkan" : "mulai");
@@ -1450,6 +1478,18 @@ public abstract class BaseAccountActivity extends Activity {
                 // v1.1.3 Enter = baris baru: suntik ulang tiap navigasi
                 // selesai (dokumen baru = listener lama hilang).
                 v.evaluateJavascript(Js.enterNewline(Store.enterNewline(BaseAccountActivity.this)), null);
+                // v1.1.6 observer kuota pola referensi: injeksi tiap
+                // halaman muse.ai selesai dimuat; sync awal 1,4 dtk
+                // dijadwalkan di dalam JS. Manual yang menunggu
+                // (Baca pemakaian dari Monitor) sync langsung.
+                selectorProbed = false;
+                if (pendingManualUsageSync) {
+                    pendingManualUsageSync = false;
+                    syncUsageNow(true);
+                } else {
+                    v.evaluateJavascript(Js.USAGE_OBSERVER_JS, null);
+                }
+                probeSelectorHealth();
                 if (sharePhase == 1) scheduleShareTick(400);
                 ui.postDelayed(() -> { if (web != null && isMuseUrl(web.getUrl())) web.evaluateJavascript(Js.AVATAR_PROBE, null); }, 2500);
                 // A14: probe login segera sesudah muat agar used hanya dari bukti login.
@@ -1835,6 +1875,23 @@ public abstract class BaseAccountActivity extends Activity {
                 boolean notifyOn = "1".equals(Store.setting(BaseAccountActivity.this, "acc_notify", "0"));
                 if (notifyOn && !prevSig.isEmpty() && !sig.equals(prevSig) && !working) postNewMessageNotification(o.optString("conv", ""));
             } catch (Exception ignored) {}
+        }
+
+        /** v1.1.6 hasil observer kuota (pola onUsageParsed referensi). */
+        @JavascriptInterface public void onUsageParsed(String json,
+                boolean manual, String source) {
+            if (!bridgeOriginOk()) return;
+            try {
+                JSONObject o = new JSONObject(json);
+                ui.post(() -> saveUsageParsed(o, manual, source));
+            } catch (Exception ignored) {}
+        }
+
+        /** v1.1.6 kegagalan sync kuota dengan alasan persis. */
+        @JavascriptInterface public void onUsageSyncFailed(String reason,
+                boolean manual) {
+            if (!bridgeOriginOk()) return;
+            ui.post(() -> saveUsageFailure(reason, manual));
         }
     }
 
@@ -2496,34 +2553,6 @@ public abstract class BaseAccountActivity extends Activity {
                 web.evaluateJavascript(Js.ipProbe(jobToken), null);
                 scheduleJobTick(6000);
                 break;
-            case "usage":
-                // Jalur data dulu (tanpa klik UI): luncurkan fetch
-                // Server Action sekali, lalu poll hasilnya. Gagal/
-                // timeout -> jatuh ke probe klik UI lama di bawah.
-                if (!usageDataDone) {
-                    if (usageDataTick == 0 && !isMuseUrl(web.getUrl())) {
-                        // Halaman belum sampai muse.ai: tunggu, jangan
-                        // bakar kesempatan jalur data di halaman asing.
-                        scheduleJobTick(1500); break;
-                    }
-                    usageDataTick++;
-                    if (usageDataTick == 1) {
-                        diag("usage-data mulai");
-                        evalJob(Js.usageData(jobToken,
-                                Store.setting(this, "usage_action_id", "")));
-                    } else if (usageDataTick > 40) {
-                        usageDataDone = true;
-                        diag("usage-data timeout, cadangan UI");
-                    } else {
-                        evalJob(Js.usageDataPoll(jobToken));
-                    }
-                    if (!usageDataDone) { scheduleJobTick(1500); break; }
-                }
-                if (usageTick == 0) probeSelectorHealth();
-                usageTick++;
-                evalJob(Js.usageStep(usageTick, jobToken));
-                scheduleJobTick(3500);
-                break;
             case "broadcast":
             case "talk":
                 if (jobPhase == 0) evalJob(Js.bcDetect(jobToken));
@@ -2593,9 +2622,9 @@ public abstract class BaseAccountActivity extends Activity {
     /**
      * Probe kesehatan selector memakai probe existing Js.bcDetect +
      * Js.bcSend(tanpa klik) dengan token khusus "selector:..." agar
-     * hasilnya tidak tertukar event job. Dijalankan di awal job usage/
-     * sync di slot hangat ini, sebelum probe usage membuka pengaturan
-     * (di halaman pengaturan kolom chat memang tidak ada).
+     * hasilnya tidak tertukar event job. Dijalankan sesudah halaman
+     * muse.ai selesai dimuat (di halaman pengaturan kolom chat
+     * memang tidak ada).
      * Tombol kirim yang nonaktif karena kolom kosong tidak bisa
      * dibedakan probe existing dari tombol hilang tanpa mengklik,
      * jadi sehat = kolom chat terdeteksi dan probe kirim tidak error.
@@ -2688,78 +2717,76 @@ public abstract class BaseAccountActivity extends Activity {
         return false;
     }
 
-    /** "24 Des 2026 07.00" dari resetsAt ISO/epoch; mentah bila tak terparse. */
-    private String formatWeeklyReset(String raw) {
-        if (raw == null || raw.trim().isEmpty()) return "";
-        String s = raw.trim();
-        try {
-            long ms;
-            if (s.matches("[0-9]{10,13}")) {
-                ms = Long.parseLong(s);
-                if (s.length() == 10) ms *= 1000L;
-            } else {
-                ms = java.time.Instant.parse(s).toEpochMilli();
-            }
-            boolean en = Store.en(this);
-            SimpleDateFormat f = new SimpleDateFormat(
-                    en ? "d MMM yyyy HH:mm" : "d MMM yyyy HH.mm",
-                    en ? Locale.US : new Locale("id", "ID"));
-            return f.format(new Date(ms));
-        } catch (Exception e) {
-            return s.length() > 48 ? s.substring(0, 48) : s;
-        }
-    }
     private static String pctText(double pct) {
         String s = String.format(Locale.US, "%.1f", pct);
         return s.endsWith(".0") ? s.substring(0, s.length() - 2) : s;
     }
 
+    // ---------- kuota v1.1.6: observer di halaman hidup ----------
+    /** Keadaan sync per slot untuk label Monitor yang segar saja:
+     *  usage_sync_<slot>.json {state, at, manual, reason}. */
+    private void writeUsageSyncState(String state, boolean manual, String reason) {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("state", state);
+            o.put("at", System.currentTimeMillis());
+            o.put("manual", manual);
+            if (reason != null && !reason.isEmpty()) o.put("reason", reason);
+            Store.putJson(this, "usage_sync_" + slot() + ".json", o);
+        } catch (Exception ignored) {}
+    }
+
     /**
-     * Hasil jalur data kuota: simpan format usage yang sama seperti
-     * jalur UI + source="data", cache action id yang berhasil.
-     * Gagal -> tandai selesai agar tick berikutnya memakai cadangan
-     * klik UI (usageStep). Sukses telat (sesudah timeout fase data,
-     * selagi cadangan UI berjalan) tetap diterima.
+     * Sync kuota sekarang di halaman akun yang hidup ini (pola
+     * scanUsageNow referensi: reinjeksi observer, lalu sync).
+     * Halaman belum siap/bukan muse.ai: manual ditahan sampai
+     * onPageFinished; otomatis dilewati (sync awal JS menyusul).
      */
-    private void handleUsageData(JSONObject o) {
-        if (!o.optBoolean("ok", false)) {
-            if (!usageDataDone) {
-                usageDataDone = true;
-                usageDataReason = o.optString("reason", "?");
-                diag("usage-data gagal " + usageDataReason
-                        + ", cadangan UI");
-            }
+    private void syncUsageNow(boolean manual) {
+        if (web == null || !pageReady || !isMuseUrl(web.getUrl())) {
+            if (manual) pendingManualUsageSync = true;
             return;
         }
+        writeUsageSyncState("syncing", manual, "");
+        web.evaluateJavascript(Js.usageSyncNow(manual), null);
+    }
+
+    /** Hasil observer kuota (data RSC / pasif / DOM) -> format usage
+     *  yang sama seperti sebelumnya agar kartu/Monitor tidak berubah. */
+    private void saveUsageParsed(JSONObject o, boolean manual, String source) {
         try {
+            boolean hasWeekly = o.has("weeklyUsedPercent")
+                    && !o.isNull("weeklyUsedPercent");
+            boolean hasExtra = o.has("additionalUsedPercent")
+                    && !o.isNull("additionalUsedPercent");
+            if (!hasWeekly && !hasExtra) return;
             JSONObject u = new JSONObject();
             u.put("ok", true);
-            u.put("source", "data");
+            u.put("source", "ui".equals(source) ? "ui" : "data");
             u.put("at", System.currentTimeMillis());
-            double weekly = o.optDouble("weeklyUsedPct", -1);
-            if (weekly >= 0) u.put("weeklyUsedPct",
-                    Math.max(0, Math.min(100, weekly)));
-            String reset = formatWeeklyReset(o.optString("resetsAt", ""));
-            if (!reset.isEmpty()) u.put("weeklyReset", reset);
-            long balance = o.has("topupBalance")
-                    ? Math.round(o.optDouble("topupBalance", -1)) : -1;
-            double total = o.optDouble("topupTotal", -1);
-            if (balance >= 0) {
-                u.put("tokensLeft", Features.formatTokens(balance, Store.en(this)));
-                u.put("tokensLeftRaw", balance);
-                if (total > 0) {
-                    u.put("extraUsedPct", Math.max(0, Math.min(100,
-                            (1.0 - balance / total) * 100.0)));
-                    u.put("tokensTotalRaw", Math.round(total));
+            if (hasWeekly) u.put("weeklyUsedPct",
+                    Math.max(0, Math.min(100, o.optDouble("weeklyUsedPercent"))));
+            String reset = o.optString("weeklyResetText", "").trim();
+            if (!reset.isEmpty() && reset.length() <= 64)
+                u.put("weeklyReset", reset);
+            String plan = o.optString("planName", "").trim();
+            if (!plan.isEmpty() && plan.length() <= 40) u.put("plan", plan);
+            if (hasExtra) u.put("extraUsedPct",
+                    Math.max(0, Math.min(100, o.optDouble("additionalUsedPercent"))));
+            String leftText = o.optString("additionalLeftText", "").trim();
+            if (!leftText.isEmpty()) {
+                long left = Features.extraTokensLeft("(" + leftText + ")");
+                if (left < 0) left = Features.parseTokens(leftText);
+                if (left >= 0) {
+                    u.put("tokensLeft", Features.formatTokens(left, Store.en(this)));
+                    u.put("tokensLeftRaw", left);
+                } else if (leftText.length() <= 48) {
+                    u.put("tokensLeft", leftText);
                 }
             }
-            String plan = o.optString("plan", "").trim();
-            if (!plan.isEmpty() && plan.length() <= 40) u.put("plan", plan);
-            if (!u.has("weeklyUsedPct") && !u.has("tokensLeft")) {
-                usageDataDone = true;
-                diag("usage-data kosong, cadangan UI");
-                return;
-            }
+            if (o.optBoolean("additionalPermanent", false))
+                u.put("extraExpiry", Store.t(this,
+                        "tidak pernah kedaluwarsa", "never expires"));
             StringBuilder sb = new StringBuilder();
             if (u.has("weeklyUsedPct")) sb.append(Store.t(this,
                     "Batas mingguan terpakai: ", "Weekly limit used: "))
@@ -2767,20 +2794,45 @@ public abstract class BaseAccountActivity extends Activity {
             if (!reset.isEmpty()) sb.append(Store.t(this,
                     "Batas mingguan reset: ", "Weekly limit resets: "))
                     .append(reset).append("\n");
-            if (balance >= 0) sb.append(Store.t(this,
-                    "Token ekstra tersisa: ", "Extra tokens left: "))
-                    .append(u.optString("tokensLeft")).append("\n");
+            if (!u.optString("tokensLeft", "").isEmpty())
+                sb.append(Store.t(this,
+                        "Token ekstra tersisa: ", "Extra tokens left: "))
+                        .append(u.optString("tokensLeft")).append("\n");
             u.put("summary", sb.toString().trim());
-            String actionId = o.optString("actionId", "");
-            if (actionId.matches("[A-Fa-f0-9]{32,64}"))
-                Store.setSetting(this, "usage_action_id", actionId);
-            diag("usage-data ok");
             Store.saveUsage(this, slot(), u);
-            finishJob(true, "usage-ok", "");
-        } catch (Exception e) {
-            usageDataDone = true;
-            diag("usage-data simpan gagal, cadangan UI");
-        }
+            writeUsageSyncState("done", manual, "");
+            if (manual && resumedUi) toast(Store.t(this,
+                    "Kuota terbaca", "Quota read")
+                    + (u.has("weeklyUsedPct")
+                        ? ": " + Store.t(this, "mingguan ", "weekly ")
+                            + pctText(u.optDouble("weeklyUsedPct")) + "%"
+                        : ""));
+        } catch (Exception ignored) {}
+    }
+
+    /** Kegagalan sync SELALU ditulis: angka lama dipertahankan,
+     *  ok=false, detail berisi alasan persis + lastAttemptAt segar.
+     *  (Job lama mati sebelum menulis, detail membeku berhari-hari.) */
+    private void saveUsageFailure(String reason, boolean manual) {
+        try {
+            String clean = reason == null || reason.trim().isEmpty()
+                    ? "no-subscription;dom" : reason.trim();
+            if (clean.length() > 120) clean = clean.substring(0, 120);
+            JSONObject prev = Store.usage(this, slot());
+            JSONObject fail = prev.length() > 0
+                    ? new JSONObject(prev.toString()) : new JSONObject();
+            fail.put("ok", false);
+            fail.put("lastAttemptAt", System.currentTimeMillis());
+            if (fail.optLong("at", 0) <= 0)
+                fail.put("at", System.currentTimeMillis());
+            fail.put("detail", Store.t(this,
+                    "kuota belum terbaca (", "quota not read yet (")
+                    + clean + ")");
+            Store.saveUsage(this, slot(), fail);
+            writeUsageSyncState("failed", manual, clean);
+            if (manual && resumedUi) toast(Store.t(this,
+                    "Kuota belum terbaca: ", "Quota not read yet: ") + clean);
+        } catch (Exception ignored) {}
     }
 
     private void handleJobEvent(String json) {
@@ -2831,54 +2883,6 @@ public abstract class BaseAccountActivity extends Activity {
                     r.put("ip", ip); r.put("at", System.currentTimeMillis());
                     Store.putJson(this, "ip_" + slot() + ".json", r);
                     finishJob(!ip.isEmpty(), ip.isEmpty() ? o.optString("err", "gagal") : ip, ip);
-                    break;
-                }
-                case "usage-data": {
-                    handleUsageData(o);
-                    break;
-                }
-                case "usage": {
-                    String text = o.optString("text", "");
-                    JSONObject parsed = UsageParser.parse(text);
-                    boolean extraSeen = o.optBoolean("extra", false)
-                            || (parsed != null && parsed.has("tokensLeft"));
-                    // v1.12.0: angka mingguan terbaca tapi ekstra belum
-                    // terlihat -> beri waktu scroll+baca ulang (tick<=8),
-                    // jangan selesai prematur tanpa token ekstra.
-                    if (parsed != null && parsed.optBoolean("ok", false)
-                            && (extraSeen || usageTick >= 8)) {
-                        parsed.put("at", System.currentTimeMillis());
-                        parsed.put("extraSeen", extraSeen);
-                        Store.saveUsage(this, slot(), parsed);
-                        finishJob(true, "usage-ok", "");
-                    } else if (usageTick >= 14) {
-                        // Angka lama yang pernah terbaca dipertahankan
-                        // (ditandai ok=false + waktu percobaan terakhir)
-                        // agar kartu akun tidak kembali "belum terbaca";
-                        // "at" tetap waktu data lama itu, bukan percobaan.
-                        JSONObject prev = Store.usage(this, slot());
-                        JSONObject fail = prev.length() > 0
-                                ? new JSONObject(prev.toString()) : new JSONObject();
-                        fail.put("ok", false);
-                        fail.put("lastAttemptAt", System.currentTimeMillis());
-                        if (fail.optLong("at", 0) <= 0)
-                            fail.put("at", System.currentTimeMillis());
-                        boolean readUnparsed = parsed != null
-                                && "usage-terbaca-tidak-terparse".equals(parsed.optString("detail", ""));
-                        fail.put("detail", readUnparsed
-                                ? Store.t(this, "seksi pemakaian terbaca tapi angka tidak terparse",
-                                        "Usage section read but numbers could not be parsed")
-                                : Store.t(this, "seksi pemakaian tidak ditemukan",
-                                        "Usage section not found")
-                                + (usageDataReason.isEmpty() ? ""
-                                        : " (data: " + usageDataReason + ")"));
-                        if (parsed != null && !parsed.optString("summary", "").isEmpty()
-                                && fail.optString("summary", "").isEmpty())
-                            fail.put("summary", parsed.optString("summary", ""));
-                        Store.saveUsage(this, slot(), fail);
-                        finishJob(false, readUnparsed ? "usage-terbaca-tidak-terparse"
-                                : "usage-tidak-terbaca", "");
-                    }
                     break;
                 }
                 case "detect": {
@@ -3366,6 +3370,15 @@ public abstract class BaseAccountActivity extends Activity {
         // hangat; suntik ulang benderanya + segarkan strip pindah akun.
         if (web != null && pageReady && isMuseUrl(web.getUrl()))
             web.evaluateJavascript(Js.enterNewline(Store.enterNewline(this)), null);
+        // v1.1.6 tab hangat dibuka lagi: sync kuota langsung di
+        // halaman hidup (pola referensi), tanpa antrean/gerbang.
+        // Selama job kirim berjalan jangan menambah fetch.
+        if (jobMode.isEmpty() && pageReady && web != null
+                && isMuseUrl(web.getUrl())) {
+            boolean manual = pendingManualUsageSync;
+            pendingManualUsageSync = false;
+            syncUsageNow(manual);
+        }
         refreshQuickSwitch();
         if (sharePhase == 1) scheduleShareTick(600);
         updateOriginLabel(web == null ? null : web.getUrl());
