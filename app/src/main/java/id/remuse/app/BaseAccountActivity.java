@@ -1195,7 +1195,9 @@ public abstract class BaseAccountActivity extends Activity {
         CookieManager.getInstance().setAcceptThirdPartyCookies(w,
                 Features.thirdPartyCookiesWanted(Features.NAV_MUSE,
                         Store.slotUsed(this, slot()), authFlowActive));
-        w.setLayerType(android.view.View.LAYER_TYPE_HARDWARE, null);
+        // v1.1.2: tanpa LAYER_TYPE_HARDWARE (kilat hitam saat surface
+        // dibuat ulang sesudah kembali); latar = warna tema.
+        w.setBackgroundColor(Ui.bg(this));
         if (!isPopup) syncBridges(w, Store.HOME_URL);
         else {
             w.removeJavascriptInterface("RemuseBridge");
@@ -1482,10 +1484,14 @@ public abstract class BaseAccountActivity extends Activity {
         heartbeatTick = new Runnable() {
             @Override public void run() {
                 Store.touchWarm(BaseAccountActivity.this, slot());
-                // Mode hemat RAM: tab latar yang idle melewati ambang ditutup (cookie tetap).
-                if (Store.ramSaver(BaseAccountActivity.this) && !resumedUi && jobMode.isEmpty()
+                // v1.1.2 RAM otomatis: tab latar idle melewati ambang
+                // ditutup sendiri (cookie tetap); peringatan dicatat
+                // untuk ditampilkan MainActivity saat dibuka lagi.
+                if (!resumedUi && jobMode.isEmpty()
                         && Features.idleExpired(Store.activeAt(BaseAccountActivity.this, slot()),
                                 System.currentTimeMillis(), Store.idleMinutes(BaseAccountActivity.this))) {
+                    Store.addRamCloseNotice(BaseAccountActivity.this,
+                            Store.displayName(BaseAccountActivity.this, slot()));
                     closeWarm();
                     return;
                 }
@@ -1494,32 +1500,24 @@ public abstract class BaseAccountActivity extends Activity {
         };
         ui.postDelayed(heartbeatTick, 40_000);
     }
-    /** Slot lain sedang mengerjakan job? (status running + target memuat slot itu) */
-    private boolean slotHasJob(int victim) {
-        JSONObject st = Store.json(this, "job_status.json");
-        if (!"running".equals(st.optString("state", ""))) return false;
-        if (System.currentTimeMillis() - st.optLong("at", 0) > 15 * 60_000L) return false;
-        JSONObject job = Store.json(this, "job.json");
-        org.json.JSONArray targets = job.optJSONArray("targets");
-        if (targets != null) for (int i = 0; i < targets.length(); i++)
-            if (targets.optInt(i, -1) == victim) return true;
-        JSONObject stage = Store.json(this, "job_stage_" + victim + ".json");
-        return System.currentTimeMillis() - stage.optLong("at", 0) < 15 * 60_000L
-                && st.optString("id", "").startsWith(stage.optString("job", "\0"));
-    }
     private void enforceWarmCap() {
-        java.util.List<Integer> warm = Store.warmSlots(this);
-        int excess = warm.size() - Store.effectiveWarmCap(this);
-        for (int i = 0; i < excess && excess > 0; i++) {
-            int victim = warm.get(i);
-            if (victim == slot()) continue;
-            if (slotHasJob(victim)) continue; // A13: cap tidak menutup slot ber-job
-            Intent close = new Intent(ACTION_CLOSE);
-            close.setPackage(getPackageName());
-            close.putExtra("slot", victim);
-            sendBroadcast(close);
-            excess--;
-        }
+        // v1.1.2: penutupan karena batas RAM dicatat sebagai
+        // peringatan untuk MainActivity (nama tab + cookie aman).
+        java.util.List<String> closed = Store.closeExcessWarmTabs(this, slot());
+        if (!closed.isEmpty())
+            Store.addRamCloseNotice(this, String.join(", ", closed));
+    }
+    /** v1.1.2 RAM otomatis: sistem memberi sinyal memori berat ->
+     *  tutup tab hangat latar tertua sampai batas adaptif; slot yang
+     *  sedang dibuka ini dan slot ber-job tidak ditutup. Peringatan
+     *  dicatat untuk MainActivity. */
+    @Override public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level < android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) return;
+        // Slot ini (keepSlot) dan slot ber-job dilindungi di Store.
+        java.util.List<String> closed = Store.closeExcessWarmTabs(this, slot());
+        if (!closed.isEmpty())
+            Store.addRamCloseNotice(this, String.join(", ", closed));
     }
     private void stopLoops() {
         if (heartbeatTick != null) ui.removeCallbacks(heartbeatTick);

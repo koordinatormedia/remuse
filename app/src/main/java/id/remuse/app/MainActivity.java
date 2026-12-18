@@ -77,6 +77,7 @@ public class MainActivity extends Activity {
     // A1/A3: extra & render ditunda sampai PIN dibuka; overlay buram menutup isi.
     private final List<Intent> deferredIntents = new ArrayList<>();
     private boolean uiUnlocked = false;
+    private boolean mainResumed = false; // dialog hanya saat di depan
     private boolean gateShowing = false;
     private boolean firstUnlockDone = false;
     private FrameLayout lockOverlay;
@@ -373,6 +374,7 @@ public class MainActivity extends Activity {
             WidgetProvider.refresh(this);
         }
         render();
+        checkRamCloseNotice();
         // Extra yang datang saat terkunci baru dijalankan sekarang, sekali.
         List<Intent> queued = new ArrayList<>(deferredIntents);
         deferredIntents.clear();
@@ -382,10 +384,12 @@ public class MainActivity extends Activity {
     }
     @Override protected void onPause() {
         super.onPause();
+        mainResumed = false;
         Store.setSetting(this, "background_at", String.valueOf(System.currentTimeMillis()));
     }
     @Override protected void onResume() {
         super.onResume();
+        mainResumed = true;
         Extras.webdavAutoCheck(this); // v1.11.0 sinkron berkala bila jatuh tempo
         applyFlagSecure();
         // Kunci otomatis: PIN/biometrik diminta lagi sesudah cukup lama di latar.
@@ -400,6 +404,36 @@ public class MainActivity extends Activity {
         if (PinGate.isSet(this) && !PinGate.isUnlocked(this)) { maybePinGate(); return; }
         if (!uiUnlocked) { onUnlocked(); return; }
         render(); maybeAutoSyncUsage(); maybePeriodicProxyTest(); WidgetProvider.refresh(this);
+        checkRamCloseNotice();
+    }
+    /** v1.1.2 RAM otomatis: sinyal memori berat -> tutup tab hangat
+     *  latar tertua sampai batas adaptif, lalu beri peringatan. */
+    @Override public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level < android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) return;
+        java.util.List<String> closed = Store.closeExcessWarmTabs(this, -1);
+        if (closed.isEmpty()) return;
+        String names = String.join(", ", closed);
+        if (uiUnlocked && mainResumed) showRamCloseWarning(names);
+        else Store.addRamCloseNotice(this, names);
+    }
+    private void showRamCloseWarning(String names) {
+        Ui.dialog(this)
+                .setTitle(t("Tab ditutup karena RAM berat",
+                        "Tabs closed due to low memory"))
+                .setMessage(t("Tab latar berikut ditutup otomatis agar aplikasi tetap ringan: ",
+                                "These background tabs were closed automatically to keep the app light: ")
+                        + names
+                        + t(". Cookie dan sesi login tetap aman; buka akunnya lagi kapan saja.",
+                            ". Login cookies and sessions are safe; reopen the account any time."))
+                .setPositiveButton(t("Mengerti", "Got it"), null)
+                .show();
+    }
+    /** Peringatan penutupan RAM yang dicatat proses akun, ditampilkan sekali. */
+    private void checkRamCloseNotice() {
+        if (!uiUnlocked) return;
+        String names = Store.takeRamCloseNotice(this);
+        if (!names.isEmpty()) showRamCloseWarning(names);
     }
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent); setIntent(intent); handleLaunchExtras(intent);
@@ -992,18 +1026,11 @@ public class MainActivity extends Activity {
         head.setPadding(Ui.dp(this, Ui.SP_16), Ui.dp(this, Ui.SP_8),
                 Ui.dp(this, Ui.SP_16), Ui.dp(this, Ui.SP_4));
         content.addView(head);
-        // v1.11.0 Quick Create 1-klik + Audit Semua.
+        // v1.1.2: tambah akun hanya lewat dialog tombol + (FAB);
+        // "Buat akun cepat" dihapus. Baris ini tinggal Audit Semua.
         LinearLayout quickRow = Ui.row(this);
         quickRow.setPadding(Ui.dp(this, Ui.SP_16), Ui.dp(this, Ui.SP_4),
                 Ui.dp(this, Ui.SP_16), Ui.dp(this, Ui.SP_4));
-        Button quickCreate = Ui.button(this, t("Buat akun cepat", "Quick create account"), true);
-        Ui.setIconText(quickCreate, Ui.I_PLUS, t("Buat akun cepat", "Quick create account"));
-        quickCreate.setContentDescription(t(
-                "Buat akun cepat: buka slot kosong berikutnya langsung ke login, nama otomatis",
-                "Quick create: open the next empty slot straight to sign-in, automatic name"));
-        quickCreate.setOnClickListener(v -> quickCreateAccount());
-        quickRow.addView(quickCreate, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         Button auditAll = Ui.button(this, t("Audit semua akun", "Audit all accounts"), false);
         Ui.setIconText(auditAll, Ui.I_SHIELD, t("Audit semua akun", "Audit all accounts"));
         auditAll.setContentDescription(t(
@@ -1205,6 +1232,7 @@ public class MainActivity extends Activity {
         cell.setClickable(true); cell.setFocusable(true);
         Ui.roleButton(cell);
         cell.setContentDescription(Store.displayName(this, slot) + ", " + statusLine(slot)
+                + ", " + quotaLine(slot)
                 + t(". Ketuk untuk membuka.", ". Tap to open."));
         FrameLayout avatarWrap = new FrameLayout(this);
         avatarWrap.setLayoutParams(new LinearLayout.LayoutParams(Ui.dp(this, 52), Ui.dp(this, 52)));
@@ -1238,6 +1266,11 @@ public class MainActivity extends Activity {
         status.setEllipsize(android.text.TextUtils.TruncateAt.END);
         statusRow.addView(status);
         cell.addView(statusRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        TextView quota = Ui.muted(this, quotaLine(slot), Ui.TYPE_CAPTION);
+        quota.setGravity(Gravity.CENTER); quota.setMaxLines(1);
+        quota.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        cell.addView(quota, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         cell.setOnClickListener(v -> openSlot(slot));
         cell.setOnLongClickListener(v -> { slotMenu(slot); return true; });
@@ -1287,6 +1320,10 @@ public class MainActivity extends Activity {
         st.setEllipsize(android.text.TextUtils.TruncateAt.END);
         statusRow.addView(st);
         texts.addView(statusRow);
+        TextView quota = Ui.muted(this, quotaLine(slot), Ui.TYPE_SMALL);
+        quota.setSingleLine(true);
+        quota.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        texts.addView(quota);
         row.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         Button more = Ui.iconButton(this, Ui.I_ELLIPSIS,
                 t("Menu akun ", "Account menu for ") + Store.displayName(this, slot), false);
@@ -1296,6 +1333,7 @@ public class MainActivity extends Activity {
         card.setClickable(true); card.setFocusable(true);
         Ui.roleButton(card);
         card.setContentDescription(Store.displayName(this, slot) + ", " + statusLine(slot)
+                + ", " + quotaLine(slot)
                 + t(". Ketuk untuk membuka.", ". Tap to open."));
         card.setOnClickListener(v -> openSlot(slot));
         card.setOnLongClickListener(v -> { slotMenu(slot); return true; });
@@ -1343,6 +1381,25 @@ public class MainActivity extends Activity {
             return false;
         });
     }
+    /** v1.1.2: kuota langsung terlihat di kartu akun layar utama. */
+    private String quotaLine(int slot) {
+        JSONObject u = Store.usage(this, slot);
+        boolean hasWeekly = u.has("weeklyUsedPct");
+        String extra = u.optString("tokensLeft", "");
+        if (!hasWeekly && extra.isEmpty())
+            return t("Kuota belum terbaca", "Quota not read yet");
+        StringBuilder b = new StringBuilder();
+        if (hasWeekly) b.append(t("Mingguan ", "Weekly "))
+                .append(String.format(java.util.Locale.US, "%.1f%%",
+                        u.optDouble("weeklyUsedPct")))
+                .append(t(" terpakai", " used"));
+        if (!extra.isEmpty()) {
+            if (b.length() > 0) b.append(" \u00b7 ");
+            b.append(t("Ekstra tersisa ", "Extra left ")).append(extra);
+        }
+        if (!usageFresh(u)) b.append(t(" \u00b7 data basi", " \u00b7 stale data"));
+        return b.toString();
+    }
     private String statusLine(int slot) {
         JSONObject w = Store.work(this, slot);
         String base;
@@ -1371,22 +1428,6 @@ public class MainActivity extends Activity {
         if (!country.isEmpty()) base += " · " + country;
         base += " · " + t("kesehatan ", "health ") + Store.healthScore(this, slot) + "/100";
         return base;
-    }
-    /** v1.11.0 Quick Create: slot kosong berikutnya langsung ke login. */
-    private void quickCreateAccount() {
-        boolean[] used = new boolean[Store.SLOT_TOTAL];
-        for (int i = 1; i <= Store.SLOT_TOTAL; i++) used[i - 1] = Store.slotUsed(this, i);
-        int slot = Features.nextEmptySlot(used);
-        if (slot < 0) {
-            toast(t("Semua 20 slot sudah terpakai", "All 20 slots are in use"));
-            return;
-        }
-        if (Store.slotName(this, slot).trim().isEmpty()
-                || Store.slotName(this, slot).startsWith("Akun "))
-            Store.setSlotName(this, slot, t("Akun ", "Account ") + slot);
-        toast(t("Slot ", "Slot ") + slot
-                + t(" dibuka untuk login akun baru", " opened for new account sign-in"));
-        openSlot(slot);
     }
     /** v1.11.0 Audit Semua: job usage semua akun lalu laporan ringkas. */
     private void auditAllAccounts() {
@@ -1746,7 +1787,7 @@ public class MainActivity extends Activity {
                     Store.setSetting(this, "acc_notify", checked ? "1" : "0");
                 }));
         card.addView(switchRow(t("Sinkron pemakaian otomatis (tab hangat)", "Auto-sync usage (warm tabs)"),
-                "1".equals(Store.setting(this, "usage_auto", "0")), (b, checked) -> {
+                "1".equals(Store.setting(this, "usage_auto", "1")), (b, checked) -> {
                     Store.setSetting(this, "usage_auto", checked ? "1" : "0");
                     if (checked) maybeAutoSyncUsage();
                 }));
@@ -2128,8 +2169,7 @@ public class MainActivity extends Activity {
         card.addView(Ui.muted(this, t("Maks ", "Max ")
                 + Store.countLabel(this, Store.effectiveWarmCap(this), "tab hangat",
                         "warm tab", "warm tabs")
-                + (Store.ramSaver(this) ? t(" (adaptif RAM). ", " (RAM-adaptive). ")
-                        : t(" di RAM. ", " in RAM. "))
+                + t(" (otomatis mengikuti RAM bebas). ", " (automatic, follows free RAM). ")
                 + t("Menutup tab melepaskan memori WebView tanpa menghapus cookie login.",
                 "Closing a tab releases WebView memory without deleting login cookies."), 13));
         content.addView(card);
@@ -2168,29 +2208,6 @@ public class MainActivity extends Activity {
             c.addView(r);
             content.addView(c);
         }
-
-        // --- Mode hemat RAM ---
-        LinearLayout ram = Ui.cardView(this);
-        ram.addView(Ui.text(this, t("Mode hemat RAM", "RAM saver mode"), Ui.TYPE_CARD_TITLE, true));
-        long availMb = -1;
-        try {
-            android.app.ActivityManager am = (android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE);
-            android.app.ActivityManager.MemoryInfo mi = new android.app.ActivityManager.MemoryInfo();
-            if (am != null) { am.getMemoryInfo(mi); availMb = mi.availMem / (1024 * 1024); }
-        } catch (Exception ignored) {}
-        ram.addView(Ui.muted(this, t("Tab latar yang idle melewati ambang ditutup otomatis (cookie tetap). Batas hangat menyesuaikan RAM bebas"
-                + (availMb >= 0 ? " (" + availMb + " MB bebas, batas kini " + Store.effectiveWarmCap(this) + ")" : "") + ".",
-                "Idle background tabs close automatically (cookies kept). The warm cap adapts to free RAM"
-                + (availMb >= 0 ? " (" + availMb + " MB free, cap now " + Store.effectiveWarmCap(this) + ")" : "") + "."), 13));
-        ram.addView(switchRow(t("Hemat RAM", "RAM saver"), Store.ramSaver(this),
-                (b, checked) -> {
-                    Store.setSetting(this, "ram_saver", checked ? "1" : "0");
-                    render();
-                }));
-        ram.addView(choiceRow(t("Tutup tab idle setelah", "Close idle tabs after"), new String[][]{
-                {"5", "5 " + t("menit", "min")}, {"15", "15 " + t("menit", "min")},
-                {"30", "30 " + t("menit", "min")}, {"60", "60 " + t("menit", "min")}}, "ram_idle_min", "15"));
-        content.addView(ram);
 
         // --- Backup otomatis terenkripsi ---
         LinearLayout backup = Ui.cardView(this);
@@ -2901,7 +2918,9 @@ public class MainActivity extends Activity {
                 new LinearLayout.LayoutParams(Ui.dp(this, 32), Ui.dp(this, 48)));
         verRow.addView(Ui.text(this, t("Versi ", "Version ") + appVersion(), 16, true));
         update.addView(verRow);
-        updateText = Ui.muted(this, UPDATE_REPO.isEmpty() ? t("Cek pembaruan belum aktif: repo GitHub Remuse belum diatur.", "Update check is not active yet: the Remuse GitHub repo is not configured.") : t("Cek rilis terbaru di GitHub.", "Check the latest GitHub release."), 14);
+        // v1.1.2: tanpa tulisan awal; hasil cek tampil di sini
+        // sesudah tombol Cek pembaruan ditekan.
+        updateText = Ui.muted(this, UPDATE_REPO.isEmpty() ? t("Cek pembaruan belum aktif: repo GitHub Remuse belum diatur.", "Update check is not active yet: the Remuse GitHub repo is not configured.") : "", 14);
         update.addView(updateText);
         Button upd = Ui.button(this, t("Cek pembaruan", "Check for updates"), true);
         Ui.setIconText(upd, Ui.I_CLOUD_DOWN, t("Cek pembaruan", "Check for updates"));
@@ -4634,7 +4653,7 @@ public class MainActivity extends Activity {
     }
 
     private void maybeAutoSyncUsage() {
-        if (!"1".equals(Store.setting(this, "usage_auto", "0"))) return;
+        if (!"1".equals(Store.setting(this, "usage_auto", "1"))) return;
         long intervalMin = 30;
         try { intervalMin = Long.parseLong(Store.setting(this, "usage_auto_min", "30")); } catch (Exception ignored) {}
         long last = 0;

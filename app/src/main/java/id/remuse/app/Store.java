@@ -873,23 +873,84 @@ public final class Store {
     public static long activeAt(Context c, int slot) {
         try { return Long.parseLong(read(c, "active_" + slot + ".txt", "0").trim()); } catch (Exception e) { return 0; }
     }
-    public static boolean ramSaver(Context c) { return "1".equals(setting(c, "ram_saver", "0")); }
+    /** v1.1.2: hemat RAM otomatis penuh, tidak ada saklar manual. */
+    public static boolean ramSaver(Context c) { return true; }
     public static int idleMinutes(Context c) {
         try { return Integer.parseInt(setting(c, "ram_idle_min", "15")); } catch (Exception e) { return 15; }
     }
     public static int effectiveWarmCap(Context c) {
-        // Mode hemat otomatis: kelas perangkat (RAM total/low-RAM) selalu
-        // membatasi; mode hemat manual (RAM bebas) hanya bisa menurunkan lagi.
-        int manualCap = WARM_CAP;
+        // v1.1.2 otomatis penuh: batas selalu adaptif RAM bebas dan
+        // kelas perangkat (RAM total/low-RAM), tanpa saklar manual.
+        int cap = WARM_CAP;
         try {
             android.app.ActivityManager am = (android.app.ActivityManager) c.getSystemService(Context.ACTIVITY_SERVICE);
             if (am == null) return WARM_CAP;
             android.app.ActivityManager.MemoryInfo mi = new android.app.ActivityManager.MemoryInfo();
             am.getMemoryInfo(mi);
-            if (ramSaver(c)) manualCap = Features.adaptiveWarmCap(mi.availMem, WARM_CAP);
-            return Features.warmCapForRam(mi.totalMem, am.isLowRamDevice(), manualCap);
+            cap = Features.adaptiveWarmCap(mi.availMem, WARM_CAP);
+            return Features.warmCapForRam(mi.totalMem, am.isLowRamDevice(), cap);
         } catch (Exception ignored) {}
-        return manualCap;
+        return cap;
+    }
+    /** Slot sedang mengerjakan job? (status running + target memuat slot itu) */
+    public static boolean slotHasJob(Context c, int victim) {
+        JSONObject st = json(c, "job_status.json");
+        if (!"running".equals(st.optString("state", ""))) return false;
+        if (System.currentTimeMillis() - st.optLong("at", 0) > 15 * 60_000L) return false;
+        JSONObject job = json(c, "job.json");
+        JSONArray targets = job.optJSONArray("targets");
+        if (targets != null) for (int i = 0; i < targets.length(); i++)
+            if (targets.optInt(i, -1) == victim) return true;
+        JSONObject stage = json(c, "job_stage_" + victim + ".json");
+        return System.currentTimeMillis() - stage.optLong("at", 0) < 15 * 60_000L
+                && st.optString("id", "").startsWith(stage.optString("job", "\0"));
+    }
+    /**
+     * v1.1.2 RAM otomatis: tutup tab hangat latar tertua sampai batas
+     * adaptif. Slot {@code keepSlot} (yang sedang dibuka, -1 bila tidak
+     * ada) dan slot ber-job tidak pernah ditutup. Berjalan di bawah
+     * kunci antar-proses agar 20 proses slot tidak menutup dobel;
+     * penanda hangat korban dihapus seketika agar tidak terhitung lagi.
+     * Mengembalikan nama tab yang ditutup (untuk peringatan).
+     */
+    public static List<String> closeExcessWarmTabs(Context c, int keepSlot) {
+        List<String> closed = new ArrayList<>();
+        withLock(c, "ram_trim.txt", () -> {
+            List<Integer> warm = warmSlots(c); // tertua dulu
+            int excess = warm.size() - effectiveWarmCap(c);
+            for (int victim : warm) {
+                if (excess <= 0) break;
+                if (victim == keepSlot) continue;
+                if (slotHasJob(c, victim)) continue; // A13
+                closed.add(displayName(c, victim));
+                clearWarm(c, victim);
+                android.content.Intent close =
+                        new android.content.Intent("id.remuse.app.CLOSE_SLOT");
+                close.setPackage(c.getPackageName());
+                close.putExtra("slot", victim);
+                c.sendBroadcast(close);
+                excess--;
+            }
+        });
+        return closed;
+    }
+    /** Catat nama tab yang ditutup karena RAM; dibaca MainActivity. */
+    public static void addRamCloseNotice(Context c, String names) {
+        if (names == null || names.trim().isEmpty()) return;
+        withLock(c, "ram_close_notice.txt", () -> {
+            String prev = read(c, "ram_close_notice.txt", "");
+            write(c, "ram_close_notice.txt",
+                    prev.isEmpty() ? names : prev + ", " + names);
+        });
+    }
+    /** Ambil + kosongkan catatan penutupan RAM ("" bila tidak ada). */
+    public static String takeRamCloseNotice(Context c) {
+        String[] out = {""};
+        withLock(c, "ram_close_notice.txt", () -> {
+            out[0] = read(c, "ram_close_notice.txt", "");
+            if (!out[0].isEmpty()) write(c, "ram_close_notice.txt", "");
+        });
+        return out[0];
     }
     // --- v1.4.0: pustaka prompt bersama Talk+Broadcast ---
     /** Daftar prompt {id,title,text,at}; template broadcast lama bermigrasi sekali. */
