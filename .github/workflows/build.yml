@@ -54,6 +54,8 @@ jobs:
             echo "REMUSE_KEY_ALIAS=$REMUSE_KEY_ALIAS"
             echo "REMUSE_KEY_PASSWORD=$REMUSE_KEY_PASSWORD"
           } >> "$GITHUB_ENV"
+      - name: Uji kuota native (mock, tanpa cookie asli)
+        run: python3 tools/test_kuota_native.py
       - name: Harness logika murni
         run: |
           mkdir -p /tmp/harness
