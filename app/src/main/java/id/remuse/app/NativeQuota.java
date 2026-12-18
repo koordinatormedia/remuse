@@ -1,0 +1,393 @@
+package id.remuse.app;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.Proxy;
+import java.net.SocketTimeoutException;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.Date;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * Pembaca kuota NATIVE di proses slot (v1.2.0, pola NexoraTalk /
+ * multi-akun-ai, ditulis ulang sendiri).
+ *
+ * Kenapa native: arsitektur Remuse satu slot = satu proses; Android
+ * membekukan WebView + timer JS slot di latar, jadi fetch kuota dari
+ * JS tidak pernah melapor (bukti HP v1.1.9:
+ * timeout@sync-30s [step=watchdog-ping-ok] — ping sampai, kerja
+ * fetch tidak selesai). Referensi yang sukses menghindari itu:
+ * RH Tech satu proses WebView hangat; Nexora/multi-akun membaca
+ * kuota native di luar WebView. Jalur ini mengikuti yang kedua,
+ * tetapi TANPA menyimpan cookie: cookie diambil sesaat dari
+ * CookieManager slot ini saat sync, dipakai untuk request ini saja,
+ * tidak dicatat ke log/file, tidak diekspor, tidak dikirim ke mana
+ * pun selain muse.ai (lewat proxy akun bila aktif, fail-closed
+ * diputuskan pemanggil).
+ *
+ * Protokol (sama seperti referensi): POST https://muse.ai/
+ * header next-action + Accept: text/x-component, body
+ * [{"includeAgreement":true}]. Action id bawaan 40e0249e... dicoba
+ * dulu, lalu 406cd444...; keduanya gagal -> discovery dari HTML
+ * beranda, maks 12 berkas /_next/static/*.js, cari
+ * fetchSubscriptionAction; id segar di-cache di memori proses saja.
+ * Timeout connect/read 8 dtk per request, anggaran total dibatasi
+ * pemanggil lewat deadline agar watchdog tidak menembak duluan.
+ * Alasan gagal persis: native-http-<kode>, native-timeout,
+ * native-network:<kelas>, native-no-subscription (no-cookie dan
+ * native-proxy-* diputuskan pemanggil sebelum request).
+ */
+final class NativeQuota {
+    private NativeQuota() {}
+
+    static final String ACTION_ID_PRIMARY =
+            "40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63";
+    static final String ACTION_ID_FALLBACK =
+            "406cd44441421b58cea8309747129141947de9f499";
+    private static final int TIMEOUT_MS = 8_000;
+    private static final int BODY_CAP = 2 * 1024 * 1024;
+    private static volatile String cachedActionId = null;
+
+    static final class Result {
+        final JSONObject parsed; // bentuk sama seperti emit JS observer
+        final String reason;     // alasan persis bila parsed == null
+        Result(JSONObject parsed, String reason) {
+            this.parsed = parsed;
+            this.reason = reason;
+        }
+    }
+
+    /**
+     * Baca kuota sekarang. Wajib dipanggil dari thread latar.
+     * proxy = Proxy.NO_PROXY hanya bila proxy akun memang mati;
+     * pemanggil bertanggung jawab fail-closed (tidak pernah direct
+     * selagi proxy akun aktif). proxyUser/proxyPass hanya untuk
+     * Proxy-Authorization pada proxy HTTP upstream langsung; jalur
+     * bridge lokal tidak membutuhkannya.
+     */
+    static Result fetch(String cookie, String userAgent, Proxy proxy,
+                        String proxyUser, String proxyPass, long deadlineMs) {
+        return fetch(cookie, userAgent, proxy, proxyUser, proxyPass,
+                deadlineMs, "https://muse.ai");
+    }
+
+    static Result fetch(String cookie, String userAgent, Proxy proxy,
+                        String proxyUser, String proxyPass, long deadlineMs,
+                        String baseUrl) {
+        String lastReason = "native-no-subscription";
+        List<String> ids = new ArrayList<>();
+        String cached = cachedActionId;
+        if (cached != null && !cached.isEmpty()) ids.add(cached);
+        if (!ids.contains(ACTION_ID_PRIMARY)) ids.add(ACTION_ID_PRIMARY);
+        if (!ids.contains(ACTION_ID_FALLBACK)) ids.add(ACTION_ID_FALLBACK);
+        for (String id : ids) {
+            if (System.currentTimeMillis() > deadlineMs) break;
+            Result r = postAction(cookie, userAgent, proxy, proxyUser,
+                    proxyPass, deadlineMs, baseUrl, id);
+            if (r.parsed != null) {
+                cachedActionId = id;
+                return r;
+            }
+            lastReason = r.reason;
+            // Timeout/jaringan: id lain hampir pasti sama nasibnya,
+            // dan anggaran waktu lebih berharga daripada mencoba.
+            if (lastReason.startsWith("native-timeout")
+                    || lastReason.startsWith("native-network")) return r;
+        }
+        // Discovery bundle bila masih ada anggaran (pola referensi:
+        // id bawaan dulu, discovery belakangan).
+        if (System.currentTimeMillis() + 4_000 < deadlineMs) {
+            String found = discoverActionId(cookie, userAgent, proxy,
+                    proxyUser, proxyPass, deadlineMs, baseUrl);
+            if (found != null && !ids.contains(found)
+                    && System.currentTimeMillis() < deadlineMs) {
+                Result r = postAction(cookie, userAgent, proxy, proxyUser,
+                        proxyPass, deadlineMs, baseUrl, found);
+                if (r.parsed != null) {
+                    cachedActionId = found;
+                    return r;
+                }
+                lastReason = r.reason;
+            }
+        }
+        return new Result(null, lastReason);
+    }
+
+    private static Result postAction(String cookie, String userAgent,
+                                     Proxy proxy, String proxyUser,
+                                     String proxyPass, long deadlineMs,
+                                     String baseUrl, String actionId) {
+        HttpURLConnection c = null;
+        try {
+            c = open(baseUrl + "/", proxy, proxyUser, proxyPass, deadlineMs);
+            c.setRequestMethod("POST");
+            c.setDoOutput(true);
+            c.setRequestProperty("Cookie", cookie);
+            c.setRequestProperty("Accept", "text/x-component");
+            c.setRequestProperty("Content-Type", "text/plain;charset=UTF-8");
+            c.setRequestProperty("next-action", actionId);
+            c.setRequestProperty("Origin", baseUrl);
+            c.setRequestProperty("Referer", baseUrl + "/");
+            if (userAgent != null && !userAgent.isEmpty())
+                c.setRequestProperty("User-Agent", userAgent);
+            byte[] body = "[{\"includeAgreement\":true}]"
+                    .getBytes(StandardCharsets.UTF_8);
+            c.setFixedLengthStreamingMode(body.length);
+            try (OutputStream os = c.getOutputStream()) { os.write(body); }
+            int code = c.getResponseCode();
+            String text = readBody(c, code);
+            JSONObject parsed = parseRsc(text);
+            if (parsed != null) return new Result(parsed, "");
+            if (code != 200) return new Result(null, "native-http-" + code);
+            return new Result(null, "native-no-subscription");
+        } catch (SocketTimeoutException e) {
+            return new Result(null, "native-timeout");
+        } catch (Exception e) {
+            return new Result(null,
+                    "native-network:" + e.getClass().getSimpleName());
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+    /** Discovery: HTML beranda -> maks 12 bundle /_next/static/*.js. */
+    private static String discoverActionId(String cookie, String userAgent,
+                                           Proxy proxy, String proxyUser,
+                                           String proxyPass, long deadlineMs,
+                                           String baseUrl) {
+        String html = getText(baseUrl + "/", cookie, userAgent, proxy,
+                proxyUser, proxyPass, deadlineMs);
+        if (html == null) return null;
+        String direct = findActionId(html);
+        if (direct != null) return direct;
+        Matcher m = Pattern.compile(
+                "src=\"([^\"]*/_next/static/[^\"]+\\.js[^\"]*)\"").matcher(html);
+        int tried = 0;
+        while (m.find() && tried < 12) {
+            if (System.currentTimeMillis() + 2_000 > deadlineMs) break;
+            tried++;
+            String src = m.group(1);
+            String url = src.startsWith("http") ? src
+                    : src.startsWith("/") ? baseUrl + src : baseUrl + "/" + src;
+            String js = getText(url, cookie, userAgent, proxy,
+                    proxyUser, proxyPass, deadlineMs);
+            if (js == null) continue;
+            String found = findActionId(js);
+            if (found != null) return found;
+        }
+        return null;
+    }
+
+    /**
+     * Action id fetchSubscriptionAction di dalam bundle: hex 32-64
+     * terpetik di dekat nama action (jendela 220 char, pola
+     * referensi), termasuk bentuk createServerReference("id",...).
+     */
+    static String findActionId(String text) {
+        if (text == null || !text.contains("fetchSubscriptionAction"))
+            return null;
+        Matcher m = Pattern.compile("[\"']([0-9a-f]{32,64})[\"']").matcher(text);
+        while (m.find()) {
+            int from = Math.max(0, m.start() - 220);
+            int to = Math.min(text.length(), m.end() + 220);
+            if (text.substring(from, to).contains("fetchSubscriptionAction"))
+                return m.group(1);
+        }
+        return null;
+    }
+
+    private static String getText(String url, String cookie, String userAgent,
+                                  Proxy proxy, String proxyUser,
+                                  String proxyPass, long deadlineMs) {
+        HttpURLConnection c = null;
+        try {
+            c = open(url, proxy, proxyUser, proxyPass, deadlineMs);
+            c.setRequestMethod("GET");
+            if (cookie != null && !cookie.isEmpty())
+                c.setRequestProperty("Cookie", cookie);
+            if (userAgent != null && !userAgent.isEmpty())
+                c.setRequestProperty("User-Agent", userAgent);
+            int code = c.getResponseCode();
+            if (code != 200) return null;
+            return readBody(c, code);
+        } catch (Exception e) {
+            return null;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+    private static HttpURLConnection open(String url, Proxy proxy,
+                                          String proxyUser, String proxyPass,
+                                          long deadlineMs) throws Exception {
+        long remain = deadlineMs - System.currentTimeMillis();
+        int timeout = (int) Math.max(1_000, Math.min(TIMEOUT_MS, remain));
+        HttpURLConnection c = (HttpURLConnection)
+                new URL(url).openConnection(proxy == null ? Proxy.NO_PROXY : proxy);
+        c.setConnectTimeout(timeout);
+        c.setReadTimeout(timeout);
+        c.setInstanceFollowRedirects(false);
+        if (proxyUser != null && !proxyUser.isEmpty()
+                && proxy != null && proxy.type() == Proxy.Type.HTTP) {
+            String cred = proxyUser + ":" + (proxyPass == null ? "" : proxyPass);
+            c.setRequestProperty("Proxy-Authorization", "Basic "
+                    + Base64.getEncoder().encodeToString(
+                            cred.getBytes(StandardCharsets.UTF_8)));
+        }
+        return c;
+    }
+
+    private static String readBody(HttpURLConnection c, int code) {
+        InputStream in = null;
+        try {
+            in = code >= 400 ? c.getErrorStream() : c.getInputStream();
+            if (in == null) return "";
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+                if (out.size() > BODY_CAP) break;
+            }
+            return new String(out.toByteArray(), StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            return "";
+        } finally {
+            if (in != null) try { in.close(); } catch (Exception ignored) {}
+        }
+    }
+
+    // ---------- parse RSC (cermin parseSubscriptionObject JS) ----------
+
+    /** RSC per baris JSON; cari rekursif objek subscription. */
+    static JSONObject parseRsc(String text) {
+        if (text == null || !text.contains("\"subscription\"")) return null;
+        for (String raw : text.split("\\r?\\n")) {
+            String line = raw.trim();
+            int colon = line.indexOf(':');
+            String json = colon > 0 && colon <= 4
+                    ? line.substring(colon + 1) : line;
+            if (!json.startsWith("{")) continue;
+            try {
+                JSONObject sub = findSubscription(new JSONObject(json));
+                if (sub != null) {
+                    JSONObject parsed = parseSubscription(sub);
+                    if (parsed != null) return parsed;
+                }
+            } catch (Exception ignored) {}
+        }
+        return null;
+    }
+
+    private static JSONObject findSubscription(Object node) {
+        if (node instanceof JSONObject) {
+            JSONObject o = (JSONObject) node;
+            JSONObject sub = o.optJSONObject("subscription");
+            if (sub != null && (sub.has("usage")
+                    || sub.has("usageRowValueLabel")
+                    || sub.has("topupRowValueLabel"))) return sub;
+            Iterator<String> keys = o.keys();
+            while (keys.hasNext()) {
+                JSONObject found = findSubscription(o.opt(keys.next()));
+                if (found != null) return found;
+            }
+        } else if (node instanceof JSONArray) {
+            JSONArray a = (JSONArray) node;
+            for (int i = 0; i < a.length(); i++) {
+                JSONObject found = findSubscription(a.opt(i));
+                if (found != null) return found;
+            }
+        }
+        return null;
+    }
+
+    /** Bentuk hasil sama persis emit JS observer agar
+     *  saveUsageParsed + format usage lama tidak berubah. */
+    static JSONObject parseSubscription(JSONObject sub) {
+        try {
+            JSONObject usage = sub.optJSONObject("usage");
+            if (usage == null) usage = new JSONObject();
+            Integer weeklyPct = null;
+            if (usage.has("percentUsed") && !usage.isNull("percentUsed"))
+                weeklyPct = (int) Math.round(usage.optDouble("percentUsed"));
+            if (weeklyPct == null) {
+                Matcher wm = Pattern.compile("(\\d{1,3})\\s*%")
+                        .matcher(sub.optString("usageRowValueLabel", ""));
+                if (wm.find()) weeklyPct = Integer.parseInt(wm.group(1));
+            }
+
+            String resetText = sub.optString("statusSubtitle", "").trim();
+            if (!resetText.isEmpty()) {
+                resetText = resetText
+                        .replaceFirst("(?i)^weekly\\s+limit\\s+resets?(?:\\s+on)?\\s+", "")
+                        .replaceFirst("(?i)^batas\\s+mingguan\\s+(?:diatur\\s+ulang|reset)(?:\\s+pada)?\\s+", "")
+                        .replaceFirst("(?i)^resets?(?:\\s+on)?\\s+", "")
+                        .replaceFirst("(?i)^diatur\\s+ulang(?:\\s+pada)?\\s+", "")
+                        .trim();
+            } else if (usage.has("resetsAt") && !usage.isNull("resetsAt")) {
+                long at = usage.optLong("resetsAt", 0);
+                if (at > 0) {
+                    long ms = at > 1_000_000_000_000L ? at : at * 1000;
+                    resetText = new SimpleDateFormat("MMM d", Locale.US)
+                            .format(new Date(ms));
+                }
+            }
+
+            String planName = sub.optString("usageRowLabel", "").trim();
+            if (planName.isEmpty()) {
+                JSONObject tier = sub.optJSONObject("tier");
+                if (tier != null) planName = tier.optString("name", "").trim();
+            }
+
+            Integer addPct = null;
+            String addLeft = "";
+            String topupLabel = sub.optString("topupRowValueLabel", "").trim();
+            if (!topupLabel.isEmpty()) {
+                Matcher am = Pattern.compile(
+                        "(\\d{1,3})\\s*%\\s*(?:used|digunakan|terpakai)"
+                                + "(?:\\s*\\(([^)]+)\\))?",
+                        Pattern.CASE_INSENSITIVE).matcher(topupLabel);
+                if (am.find()) {
+                    addPct = Integer.parseInt(am.group(1));
+                    if (am.group(2) != null) addLeft = am.group(2).trim();
+                } else {
+                    addLeft = topupLabel;
+                }
+            }
+            double topupTotal = sub.optDouble("topupTotal", 0);
+            double topupBalance = sub.optDouble("topupBalance", 0);
+            if (addPct == null && topupTotal > 0
+                    && sub.has("topupBalance") && !sub.isNull("topupBalance"))
+                addPct = (int) Math.max(0, Math.min(100,
+                        Math.round((1 - topupBalance / topupTotal) * 100)));
+            if (addLeft.isEmpty() && topupBalance > 0)
+                addLeft = String.valueOf(Math.round(topupBalance));
+            boolean addPermanent = topupTotal > 0 || topupBalance > 0
+                    || !sub.optString("topupRowLabel", "").trim().isEmpty();
+
+            if (weeklyPct == null && addPct == null) return null;
+            JSONObject out = new JSONObject();
+            out.put("planName", planName);
+            if (weeklyPct != null) out.put("weeklyUsedPercent", weeklyPct);
+            out.put("weeklyResetText", resetText);
+            if (addPct != null) out.put("additionalUsedPercent", addPct);
+            out.put("additionalLeftText", addLeft);
+            out.put("additionalPermanent", addPermanent);
+            return out;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+}

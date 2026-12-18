@@ -48,6 +48,8 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.InetSocketAddress;
+import java.net.Proxy;
 import java.net.URL;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
@@ -2755,13 +2757,16 @@ public abstract class BaseAccountActivity extends Activity {
     }
 
     /**
-     * Sync kuota sekarang di halaman akun yang hidup ini (pola
-     * scanUsageNow referensi: reinjeksi observer, lalu sync).
-     * Halaman belum siap/bukan muse.ai: manual ditahan sampai
-     * onPageFinished; otomatis dilewati (sync awal JS menyusul).
+     * Sync kuota sekarang. v1.2.0 jalur utama NATIVE di proses slot
+     * ini (NativeQuota, pola Nexora/multi-akun): tidak bergantung
+     * WebView/timer JS yang dibekukan Android di latar (bukti HP
+     * v1.1.9 watchdog-ping-ok). JS observer tetap cadangan, hanya
+     * bila native gagal DAN halaman akun sedang di depan.
+     * Native tidak butuh halaman siap: cookie slot diambil sesaat
+     * dari CookieManager, tidak dicatat/diekspor/disimpan.
      */
     private void syncUsageNow(boolean manual) {
-        if (web == null || !pageReady || !isMuseUrl(web.getUrl())) {
+        if (usageSyncInFlight) {
             if (manual) pendingManualUsageSync = true;
             return;
         }
@@ -2769,15 +2774,110 @@ public abstract class BaseAccountActivity extends Activity {
         usageSyncManual = manual;
         usageSyncPingAt = 0;
         usageSyncEvalValue = "";
-        writeUsageSyncState("syncing", manual, "");
-        // v1.1.9 akar watchdog v1.1.8: sinyal slot hangat datang
-        // selagi aktivitas di latar dan WebView sudah di-onPause
-        // (onPause sebelum sync mulai), jadi evaluateJavascript +
-        // timer JS membeku dan deadline 18 dtk pun tak pernah
-        // menembak. Bangunkan WebView dulu; pause dipulihkan
-        // sesudah hasil tersimpan bila masih di latar.
-        keepWebAliveForJob();
+        writeUsageSyncState("syncing", manual, "native");
         final int gen = ++usageSyncGen;
+        // Cookie sesaat di thread UI; hanya hidup di variabel ini +
+        // thread native di bawah, tidak pernah ditulis ke mana pun.
+        String cookie = null;
+        try {
+            CookieManager cm = CookieManager.getInstance();
+            cookie = cm.getCookie(Store.HOME_URL);
+            // Gabung www.muse.ai seperti ekspor sesi: nama yang belum
+            // ada saja, agar header Cookie tidak dobel.
+            String www = cm.getCookie("https://www.muse.ai");
+            if (www != null && !www.trim().isEmpty()) {
+                if (cookie == null || cookie.trim().isEmpty()) cookie = www;
+                else {
+                    StringBuilder merged = new StringBuilder(cookie);
+                    for (String part : www.split(";")) {
+                        String kv = part.trim();
+                        int eq = kv.indexOf('=');
+                        if (eq <= 0) continue;
+                        String name = kv.substring(0, eq).trim();
+                        if (!cookie.contains(name + "="))
+                            merged.append("; ").append(kv);
+                    }
+                    cookie = merged.toString();
+                }
+            }
+        } catch (Exception ignored) {}
+        if (cookie == null || cookie.trim().isEmpty()) {
+            saveUsageFailure("no-cookie", manual);
+            return;
+        }
+        // Proxy akun fail-closed: bridge lokal yang sudah jalan
+        // dipakai ulang; bridge mati dicoba hidupkan lewat
+        // applyProxy; tetap tidak bisa = gagal jujur, TIDAK direct.
+        JSONObject p = Store.proxy(this, slot());
+        Proxy proxy = Proxy.NO_PROXY;
+        String proxyUser = "", proxyPass = "";
+        if (p.optBoolean("enabled", false)) {
+            String user = p.optString("user", "");
+            if (!user.isEmpty()) {
+                if (proxyBridge == null || !proxyBridge.isRunning())
+                    applyProxy();
+                if (proxyBridge != null && proxyBridge.isRunning()) {
+                    proxy = new Proxy(Proxy.Type.HTTP, new InetSocketAddress(
+                            "127.0.0.1", proxyBridge.localPort()));
+                } else {
+                    saveUsageFailure("native-proxy-bridge-mati", manual);
+                    return;
+                }
+            } else {
+                String host = p.optString("host", "").trim();
+                int port = p.optInt("port", 0);
+                String type = p.optString("type", "http").trim()
+                        .toLowerCase(Locale.US);
+                if (host.isEmpty() || port <= 0 || port > 65535
+                        || (!"http".equals(type) && !"socks5".equals(type)
+                            && !"socks".equals(type))) {
+                    saveUsageFailure("native-proxy-invalid", manual);
+                    return;
+                }
+                proxy = new Proxy("http".equals(type)
+                        ? Proxy.Type.HTTP : Proxy.Type.SOCKS,
+                        new InetSocketAddress(host, port));
+            }
+            if (proxyBlocked) {
+                saveUsageFailure("native-proxy-blocked", manual);
+                return;
+            }
+        }
+        final String fCookie = cookie;
+        final Proxy fProxy = proxy;
+        final String fUser = proxyUser, fPass = proxyPass;
+        final String fUa = ua();
+        armUsageWatchdog(35_000);
+        Thread t = new Thread(() -> {
+            NativeQuota.Result r = NativeQuota.fetch(fCookie, fUa, fProxy,
+                    fUser, fPass, System.currentTimeMillis() + 26_000);
+            ui.post(() -> {
+                if (gen != usageSyncGen || !usageSyncInFlight) return;
+                if (r.parsed != null) {
+                    diag("kuota-native=ok");
+                    saveUsageParsed(r.parsed, manual, "data");
+                } else if (resumedUi && web != null && pageReady
+                        && isMuseUrl(web.getUrl())) {
+                    // Cadangan JS observer hanya di halaman depan,
+                    // tempat timer JS benar-benar hidup.
+                    diag("kuota-native=gagal " + r.reason + " -> js");
+                    writeUsageSyncState("syncing", manual,
+                            "native:" + r.reason);
+                    syncUsageJs(manual, gen);
+                } else {
+                    saveUsageFailure(r.reason, manual);
+                }
+            });
+        }, "remuse-kuota-native-" + slot());
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /** Cadangan JS observer di halaman depan (jalur v1.1.6-1.1.9). */
+    private void syncUsageJs(boolean manual, final int gen) {
+        usageSyncPingAt = 0;
+        usageSyncEvalValue = "";
+        keepWebAliveForJob();
         web.evaluateJavascript(Js.usageSyncNow(manual), value -> {
             if (gen != usageSyncGen) return;
             usageSyncEvalValue = value == null ? "null" : value;
@@ -2800,20 +2900,19 @@ public abstract class BaseAccountActivity extends Activity {
 
     /** Watchdog 30 dtk, dipasang ulang tiap ping agar sync antre
      *  (manual sesudah otomatis) tidak dibunuh watchdog lama. */
-    private void armUsageWatchdog() {
+    private void armUsageWatchdog() { armUsageWatchdog(30_000); }
+
+    private void armUsageWatchdog(long delayMs) {
         if (usageWatchdog != null) ui.removeCallbacks(usageWatchdog);
         final int gen = usageSyncGen;
         usageWatchdog = () -> {
             if (gen != usageSyncGen || !usageSyncInFlight) return;
             saveUsageFailure(usageSyncPingAt == 0
-                    ? "js-mati/ping-gagal eval="
-                            + (usageSyncEvalValue.isEmpty()
-                                    ? "tak-ada-callback" : usageSyncEvalValue)
-                            + " [step=watchdog]"
+                    ? "native-timeout [step=watchdog]"
                     : "timeout@sync-30s;dom [step=watchdog-ping-ok]",
                     usageSyncManual);
         };
-        ui.postDelayed(usageWatchdog, 30_000);
+        ui.postDelayed(usageWatchdog, delayMs);
     }
 
     /** Sync selesai: lepas watchdog; pulihkan pause bila di latar
@@ -2827,6 +2926,11 @@ public abstract class BaseAccountActivity extends Activity {
         }
         if (!resumedUi && jobMode.isEmpty() && web != null) {
             try { web.onPause(); } catch (Exception ignored) {}
+        }
+        // Manual yang datang selagi sync berjalan: satu putaran lagi.
+        if (pendingManualUsageSync) {
+            pendingManualUsageSync = false;
+            ui.post(() -> syncUsageNow(true));
         }
     }
 
