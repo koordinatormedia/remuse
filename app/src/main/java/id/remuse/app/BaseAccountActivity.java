@@ -176,6 +176,7 @@ public abstract class BaseAccountActivity extends Activity {
     // v1.1.6: Baca pemakaian manual menunggu halaman akun siap di
     // depan (pola referensi: dingin dibuka dulu, bukan job latar).
     private boolean pendingManualUsageSync = false;
+    private volatile boolean usageSyncInFlight = false;
     private boolean selectorProbed = false; // probe selector sekali per muatan halaman
     private final StringBuilder probeLog = new StringBuilder();
     // v1.9.8: watchdog fase berbasis waktu + diagnostik tahap +
@@ -909,25 +910,17 @@ public abstract class BaseAccountActivity extends Activity {
     }
 
     private boolean bridgesOn = false;
-    /**
-     * Bridge hanya terpasang saat halaman https muse.ai/www.muse.ai;
-     * host auth (Facebook/Google/Apple/Clerk) tidak pernah melihatnya.
-     * Hanya WebView utama — popup OAuth tidak pernah diberi bridge.
-     */
+    /** v1.1.7: bridge dipasang SEKALI (pola referensi), tidak dicabut/
+     *  dipasang ulang (objek JS sesudah halaman termuat bisa tak terlihat
+     *  sampai reload -> hasil kuota hilang diam-diam). Keamanan: semua
+     *  metode bridge memeriksa bridgeOriginOk (https muse.ai saja);
+     *  popup OAuth tidak pernah diberi bridge. */
     private void syncBridges(WebView w, String url) {
-        if (w != web) return;
-        boolean want = isMuseUrl(url);
-        if (want == bridgesOn) return;
-        bridgesOn = want;
-        if (want) {
-            w.addJavascriptInterface(new Bridge(), "RemuseBridge");
-            w.addJavascriptInterface(new BlobBridge(), "RemuseBlob");
-            w.addJavascriptInterface(new JobBridge(), "RemuseJob");
-        } else {
-            w.removeJavascriptInterface("RemuseBridge");
-            w.removeJavascriptInterface("RemuseBlob");
-            w.removeJavascriptInterface("RemuseJob");
-        }
+        if (w != web || bridgesOn) return;
+        bridgesOn = true;
+        w.addJavascriptInterface(new Bridge(), "RemuseBridge");
+        w.addJavascriptInterface(new BlobBridge(), "RemuseBlob");
+        w.addJavascriptInterface(new JobBridge(), "RemuseJob");
     }
     private boolean bridgeOriginOk() { return web != null && isMuseUrl(web.getUrl()); }
 
@@ -2747,13 +2740,21 @@ public abstract class BaseAccountActivity extends Activity {
             if (manual) pendingManualUsageSync = true;
             return;
         }
+        usageSyncInFlight = true;
         writeUsageSyncState("syncing", manual, "");
         web.evaluateJavascript(Js.usageSyncNow(manual), null);
+        ui.postDelayed(() -> {
+            if (usageSyncInFlight) {
+                usageSyncInFlight = false;
+                saveUsageFailure("timeout@sync-25s;dom", manual);
+            }
+        }, 25_000);
     }
 
     /** Hasil observer kuota (data RSC / pasif / DOM) -> format usage
      *  yang sama seperti sebelumnya agar kartu/Monitor tidak berubah. */
     private void saveUsageParsed(JSONObject o, boolean manual, String source) {
+        usageSyncInFlight = false;
         try {
             boolean hasWeekly = o.has("weeklyUsedPercent")
                     && !o.isNull("weeklyUsedPercent");
@@ -2814,6 +2815,7 @@ public abstract class BaseAccountActivity extends Activity {
      *  ok=false, detail berisi alasan persis + lastAttemptAt segar.
      *  (Job lama mati sebelum menulis, detail membeku berhari-hari.) */
     private void saveUsageFailure(String reason, boolean manual) {
+        usageSyncInFlight = false;
         try {
             String clean = reason == null || reason.trim().isEmpty()
                     ? "no-subscription;dom" : reason.trim();
@@ -3405,8 +3407,8 @@ public abstract class BaseAccountActivity extends Activity {
         Store.touchActive(this, slot());
         // Selama job berjalan WebView tidak di-pause dan timer JS
         // tidak dibekukan, agar polling fase lanjut di latar.
-        if (web != null && jobMode.isEmpty()) web.onPause();
-        else if (!jobMode.isEmpty()) keepWebAliveForJob();
+        if (web != null && jobMode.isEmpty() && !usageSyncInFlight) web.onPause();
+        else if (!jobMode.isEmpty() || usageSyncInFlight) keepWebAliveForJob();
         CookieManager.getInstance().flush();
     }
     @Override protected void onDestroy() {

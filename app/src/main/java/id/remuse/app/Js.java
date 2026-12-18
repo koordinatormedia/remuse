@@ -610,17 +610,29 @@ public final class Js {
         "    return true;\n" +
         "  }\n" +
         "\n" +
+        "  function fetchWithTimeout(url, opts, ms) {\n" +
+        "    var ctl = null; try { ctl = new AbortController(); } catch (e) {}\n" +
+        "    var o = {}; opts = opts || {}; for (var k in opts) o[k] = opts[k];\n" +
+        "    if (ctl) o.signal = ctl.signal;\n" +
+        "    var timer = ctl ? setTimeout(function() { try { ctl.abort(); } catch (e) {} }, ms) : null;\n" +
+        "    var race = new Promise(function(_, rej) { setTimeout(function() { var e = new Error('timeout'); e.__remuseTimeout = true; rej(e); }, ms + 500); });\n" +
+        "    return Promise.race([window.__remuseRawFetch(url, o), race]).then(function(r) { if (timer) clearTimeout(timer); return r; }, function(e) { if (timer) clearTimeout(timer); if (e && (e.name === 'AbortError' || e.__remuseTimeout)) { var t = new Error('timeout'); t.__remuseTimeout = true; throw t; } throw e; });\n" +
+        "  }\n" +
+        "\n" +
         "  async function resolveSubscriptionActionId() {\n" +
         "    if (window.__remuseSubActionId) return window.__remuseSubActionId;\n" +
         "    try {\n" +
         "      var scripts = document.querySelectorAll('script[src*=\"/_next/static/\"]');\n" +
-        "      for (var i = 0; i < scripts.length; i++) {\n" +
+        "      var deadline = Date.now() + 12000;\n" +
+        "      for (var i = 0; i < scripts.length && i < 16; i++) {\n" +
+        "        if (Date.now() > deadline) break;\n" +
         "        var src = scripts[i].src;\n" +
         "        if (!src) continue;\n" +
         "        try {\n" +
-        "          var res = await window.__remuseRawFetch(src, { cache: 'force-cache' });\n" +
+        "          var res = await fetchWithTimeout(src, { cache: 'force-cache' }, Math.max(1000, Math.min(5000, deadline - Date.now())));\n" +
         "          var txt = await res.text();\n" +
-        "          var m = txt.match(/[\"']([0-9a-f]{40,42})[\"'][^;\\n]{0,120}\"fetchSubscriptionAction\"/);\n" +
+        "          var mPre = txt.match(/\\.A\\((\\d+)\\)\\.then\\(\\(\\{preloadHatchSettingsData\\b/); if (mPre) window.__remusePreloadModId = parseInt(mPre[1], 10);\n" +
+        "          var m = txt.match(/createServerReference\\)\\(\"([0-9a-f]{32,64})\"[^)]*\"fetchSubscriptionAction\"\\)/) || txt.match(/[\"']([0-9a-f]{40,42})[\"'][^;\\n]{0,120}\"fetchSubscriptionAction\"/);\n" +
         "          if (m && m[1]) {\n" +
         "            window.__remuseSubActionId = m[1];\n" +
         "            return m[1];\n" +
@@ -629,6 +641,20 @@ public final class Js {
         "      }\n" +
         "    } catch (e) {}\n" +
         "    return FALLBACK_SUB_ACTION_ID;\n" +
+        "  }\n" +
+        "\n" +
+        "  async function tryRuntimeCallServer() {\n" +
+        "    var tpGlobal = globalThis.TURBOPACK;\n" +
+        "    if (!tpGlobal || Array.isArray(tpGlobal) || typeof tpGlobal.push !== 'function') return null;\n" +
+        "    if (!window.__remuseTp) { tpGlobal.push(['__remuse_init__', 999999992, function(ctx) { window.__remuseTp = ctx; }]); tpGlobal.push(['__remuse_run__', { otherChunks: [], runtimeModuleIds: [999999992] }]); }\n" +
+        "    var tp = window.__remuseTp; if (!tp) return null;\n" +
+        "    if (window.__remusePreloadModId && !window.__remuseSubActionId && typeof tp.A === 'function') { try { await Promise.race([tp.A(window.__remusePreloadModId), new Promise(function(_, rej) { setTimeout(function() { rej(new Error('timeout')); }, 8000); })]); } catch (e) {} }\n" +
+        "    var fn = null; if (tp.c && typeof tp.c.values === 'function') { for (var m of tp.c.values()) { if (m && m.exports && typeof m.exports.callServer === 'function') { fn = m.exports.callServer; break; } } }\n" +
+        "    if (!fn) return null;\n" +
+        "    var aid = window.__remuseSubActionId || '40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63';\n" +
+        "    var res = await Promise.race([fn(aid, [{ includeAgreement: true }]), new Promise(function(_, rej) { setTimeout(function() { var e = new Error('timeout'); e.__remuseTimeout = true; rej(e); }, 10000); })]);\n" +
+        "    if (res && res.subscription) return parseSubscriptionObject(res.subscription);\n" +
+        "    return parseSubscriptionObject(res);\n" +
         "  }\n" +
         "\n" +
         "  async function fetchQuotaDirect(isManual) {\n" +
@@ -642,10 +668,11 @@ public final class Js {
         "    var lastReason = 'no-subscription';\n" +
         "    try {\n" +
         "      var actionId = await resolveSubscriptionActionId();\n" +
+        "      try { var rt = await tryRuntimeCallServer(); if (rt) return emitQuota(rt, isManual, 'data'); } catch (eRt) { lastReason = (eRt && eRt.__remuseTimeout ? 'timeout' : 'runtime') + '@callServer'; }\n" +
         "      var endpoints = [location.pathname || '/', '/'];\n" +
         "      for (var ei = 0; ei < endpoints.length; ei++) {\n" +
         "        try {\n" +
-        "          var res = await window.__remuseRawFetch(endpoints[ei], {\n" +
+        "          var res = await fetchWithTimeout(endpoints[ei], {\n" +
         "            method: 'POST',\n" +
         "            credentials: 'include',\n" +
         "            headers: {\n" +
@@ -654,7 +681,8 @@ public final class Js {
         "              'Next-Action': actionId\n" +
         "            },\n" +
         "            body: JSON.stringify([{ includeAgreement: false }])\n" +
-        "          });\n" +
+        "          }, 8000);\n" +
+        "          if (res && res.status === 409) { res = await fetchWithTimeout(endpoints[ei], { method: 'POST', credentials: 'include', headers: { 'Accept': 'text/x-component', 'Content-Type': 'text/plain;charset=UTF-8', 'Next-Action': actionId }, body: JSON.stringify([{ includeAgreement: true }]) }, 8000); }\n" +
         "          if (res && res.ok) {\n" +
         "            var txt = await res.text();\n" +
         "            var parsed = parseRscText(txt);\n" +
@@ -666,7 +694,7 @@ public final class Js {
         "            lastReason = 'http-' + (res ? res.status : 0) + '@' + endpoints[ei];\n" +
         "          }\n" +
         "        } catch (e) {\n" +
-        "          lastReason = 'network@' + endpoints[ei] + ':' + String(e && e.message || e || 'error').slice(0, 80);\n" +
+        "          lastReason = (e && e.__remuseTimeout ? 'timeout@' : 'network@') + endpoints[ei] + ':' + String(e && e.message || e || 'error').slice(0, 80);\n" +
         "        }\n" +
         "      }\n" +
         "    } catch (e) {\n" +

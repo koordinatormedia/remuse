@@ -81,6 +81,7 @@ public class MainActivity extends Activity {
     private boolean mainResumed = false; // dialog hanya saat di depan
     private boolean gateShowing = false;
     private boolean firstUnlockDone = false;
+    private long lastWarmUsageSyncAt = 0;
     private FrameLayout lockOverlay;
     private FrameLayout rootView;
     private ScrollView scrollView;
@@ -406,6 +407,10 @@ public class MainActivity extends Activity {
         if (PinGate.isSet(this) && !PinGate.isUnlocked(this)) { maybePinGate(); return; }
         if (!uiUnlocked) { onUnlocked(); return; }
         render(); maybePeriodicProxyTest(); WidgetProvider.refresh(this);
+        if (System.currentTimeMillis() - lastWarmUsageSyncAt > 60_000) {
+            lastWarmUsageSyncAt = System.currentTimeMillis();
+            if (syncWarmUsage(usedSlots()) > 0) render();
+        }
         checkRamCloseNotice();
     }
     /** v1.1.2 RAM otomatis: sinyal memori berat -> tutup tab hangat
@@ -1688,6 +1693,10 @@ public class MainActivity extends Activity {
             Intent i = new Intent(BaseAccountActivity.ACTION_USAGE_SYNC);
             i.setPackage(getPackageName());
             i.putExtra("slot", slot);
+            try { JSONObject st = new JSONObject(); st.put("state", "syncing");
+                st.put("at", System.currentTimeMillis()); st.put("manual", false);
+                Store.putJson(this, "usage_sync_" + slot + ".json", st);
+            } catch (Exception ignored) {}
             sendBroadcast(i);
             warm++;
         }

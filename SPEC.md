@@ -1,6 +1,6 @@
 # SPEC Remuse
 
-Dokumen ini menggambarkan fitur Remuse versi 1.1.6.
+Dokumen ini menggambarkan fitur Remuse versi 1.1.7.
 
 ## Fondasi
 - 20 slot akun muse.ai; tiap slot Activity + proses sendiri (`:acc1`..`:acc20`),
