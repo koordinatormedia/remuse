@@ -2,6 +2,8 @@
 <resources>
     <style name="AppTheme" parent="android:Theme.Material.Light.NoActionBar">
         <item name="android:windowBackground">#EAF4FF</item>
+        <item name="android:windowSplashScreenBackground">#EAF4FF</item>
+        <item name="android:windowSplashScreenIconBackgroundColor">#EAF4FF</item>
         <item name="android:statusBarColor">#00000000</item>
         <item name="android:navigationBarColor">#00000000</item>
         <item name="android:windowLightStatusBar">true</item>

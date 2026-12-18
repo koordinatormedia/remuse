@@ -505,6 +505,7 @@ public class MainActivity extends Activity {
         rootView = root;
         root.setLayoutParams(new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        root.setBackgroundColor(Ui.bg(this)); // anti layar hitam buka pertama
         Ui.applyWallpaper(this, root);
         Ui.applyInsets(root);
         LinearLayout inner = Ui.centeredColumn(this);

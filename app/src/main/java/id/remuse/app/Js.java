@@ -608,11 +608,12 @@ public final class Js {
         "if(ids.length<2)throw e;return tryCandidates(ids.slice(1));});}" +
         "try{" +
         "if(!/(^|\\.)muse\\.ai$/i.test(location.hostname||'')){fail('bukan-muse');return '';}" +
-        "var first=validId(CACHED)?postAction(CACHED):Promise.reject(new Error('no-cache'));" +
-        "first.then(function(r){done(r);}).catch(function(e1){" +
+        "var FALLBACK=['406cd44441421b58cea8309747129141947de9f499'," +
+        "'40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63'];" +
+        "var firstIds=(validId(CACHED)?[CACHED]:[]).concat(FALLBACK);" +
+        "tryCandidates(firstIds).then(function(r){done(r);}).catch(function(e1){" +
         "discover().then(function(ids){" +
-        "if(!ids.length){fail(validId(CACHED)" +
-        "?String(e1&&e1.message||e1||'gagal'):'no-action-id');return;}" +
+        "if(!ids.length){fail(String(e1&&e1.message||e1||'no-action-id'));return;}" +
         "return tryCandidates(ids).then(function(r){done(r);});" +
         "}).catch(function(e2){fail(String(e2&&e2.message||e2||'gagal'));});});" +
         "}catch(e){fail('error');}" +
