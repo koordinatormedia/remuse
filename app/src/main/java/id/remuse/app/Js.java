@@ -131,6 +131,8 @@ public final class Js {
         "var st=getComputedStyle(el);return st.display!=='none'&&st.visibility!=='hidden';}," +
         "composer:function(){var sels=['textarea[data-testid*=\"composer\" i]','textarea[placeholder*=\"pesan\" i]'," +
         "'textarea[placeholder*=\"message\" i]','textarea[placeholder*=\"tulis\" i]','textarea[placeholder*=\"ask\" i]'," +
+        "'textarea[placeholder*=\"ketik\" i]','[contenteditable=\"true\"][placeholder*=\"pesan\" i]'," +
+        "'[contenteditable=\"true\"][data-placeholder*=\"pesan\" i]','[contenteditable=\"true\"][data-placeholder*=\"message\" i]'," +
         "'[contenteditable=\"true\"][role=\"textbox\"]','[contenteditable=\"true\"][aria-label*=\"message\" i]'," +
         "'[contenteditable=\"true\"][aria-label*=\"pesan\" i]'];" +
         "for(var i=0;i<sels.length;i++){var els=document.querySelectorAll(sels[i]);" +

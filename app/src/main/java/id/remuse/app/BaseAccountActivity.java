@@ -2673,14 +2673,22 @@ public abstract class BaseAccountActivity extends Activity {
                     : Store.t(this, "kolom chat tidak terdeteksi di halaman ini",
                             "chat field not detected on this page"));
         } else if ("send".equals(step)) {
-            // Hanya kegagalan keras yang menurunkan kesehatan; tombol
-            // nonaktif saat kolom kosong bukan bukti selector rusak.
+            // Probe kirim tanpa klik: stillready = tombol kirim ketemu
+            // dan aktif, notready = ketemu tapi nonaktif (kolom kosong)
+            // — keduanya bukti selector tombol kirim hidup, dicatat
+            // sebagai probe "send" ok. Dulu hasil ok ini tidak pernah
+            // dicatat, jadi sehat penuh (detect+send) mustahil tercapai
+            // dan Monitor selamanya "sehat 0 bermasalah N".
             String reason = o.optString("reason", "");
-            // nocomposer sudah dicatat probe detect; di sini hanya error keras.
-            if ("error".equals(reason))
-                Jobs.recordSelectorHealth(this, slot(), false,
+            if ("stillready".equals(reason) || "notready".equals(reason))
+                Jobs.recordSelectorProbe(this, slot(), "send", true,
+                        Store.t(this, "tombol kirim terdeteksi",
+                                "send button detected"));
+            else if ("error".equals(reason))
+                Jobs.recordSelectorProbe(this, slot(), "send", false,
                         Store.t(this, "probe tombol kirim gagal",
                                 "send-button probe failed"));
+            // nocomposer sudah dicatat probe detect.
         }
     }
 
