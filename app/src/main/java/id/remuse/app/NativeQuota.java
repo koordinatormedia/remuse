@@ -106,29 +106,69 @@ final class NativeQuota {
         if (cached != null && !cached.isEmpty()) ids.add(cached);
         if (!ids.contains(ACTION_ID_PRIMARY)) ids.add(ACTION_ID_PRIMARY);
         if (!ids.contains(ACTION_ID_FALLBACK)) ids.add(ACTION_ID_FALLBACK);
+        boolean saw409 = false;
         for (String id : ids) {
             if (System.currentTimeMillis() > deadlineMs) break;
             Result r = postAction(cookie, userAgent, proxy, proxyUser,
-                    proxyPass, deadlineMs, baseUrl, id);
+                    proxyPass, deadlineMs, baseUrl, id, true);
             if (r.parsed != null) {
                 cachedActionId = id;
                 return r;
             }
             lastReason = r.reason;
-            // Timeout/jaringan: id lain hampir pasti sama nasibnya,
-            // dan anggaran waktu lebih berharga daripada mencoba.
             if (lastReason.startsWith("native-timeout")
                     || lastReason.startsWith("native-network")) return r;
+            if ("native-http-409".equals(lastReason)) { saw409 = true; break; }
         }
-        // Discovery bundle bila masih ada anggaran (pola referensi:
-        // id bawaan dulu, discovery belakangan).
+        // 409 = action id basi/konflik deployment (bukti HP v1.2.2):
+        // WAJIB discovery segar dari bundle lalu retry id baru, bukan
+        // mengulang id bawaan lain yang sama-sama basi. Varian
+        // includeAgreement:false dicoba untuk id segar (pola RH Tech)
+        // sebelum true (pola Nexora/multi-akun).
+        if (saw409) {
+            cachedActionId = null;
+            String found = discoverActionId(cookie, userAgent, proxy,
+                    proxyUser, proxyPass, deadlineMs, baseUrl);
+            if (found != null && !ids.contains(found)) {
+                for (boolean agree : new boolean[]{false, true}) {
+                    if (System.currentTimeMillis() > deadlineMs) break;
+                    Result r = postAction(cookie, userAgent, proxy,
+                            proxyUser, proxyPass, deadlineMs, baseUrl,
+                            found, agree);
+                    if (r.parsed != null) {
+                        cachedActionId = found;
+                        return r;
+                    }
+                    lastReason = r.reason;
+                    if (lastReason.startsWith("native-timeout")
+                            || lastReason.startsWith("native-network"))
+                        return r;
+                }
+                return new Result(null, lastReason + " [409-discovery-id-baru-gagal]");
+            }
+            // Discovery tidak menemukan id baru: varian false id
+            // bawaan sebagai usaha terakhir, alasan menyebutnya.
+            for (String id : ids) {
+                if (System.currentTimeMillis() > deadlineMs) break;
+                Result r = postAction(cookie, userAgent, proxy, proxyUser,
+                        proxyPass, deadlineMs, baseUrl, id, false);
+                if (r.parsed != null) {
+                    cachedActionId = id;
+                    return r;
+                }
+                lastReason = r.reason;
+            }
+            return new Result(null, lastReason
+                    + " [409-discovery-tidak-ketemu-id-baru]");
+        }
+        // Bukan 409: discovery belakangan seperti referensi.
         if (System.currentTimeMillis() + 4_000 < deadlineMs) {
             String found = discoverActionId(cookie, userAgent, proxy,
                     proxyUser, proxyPass, deadlineMs, baseUrl);
             if (found != null && !ids.contains(found)
                     && System.currentTimeMillis() < deadlineMs) {
                 Result r = postAction(cookie, userAgent, proxy, proxyUser,
-                        proxyPass, deadlineMs, baseUrl, found);
+                        proxyPass, deadlineMs, baseUrl, found, true);
                 if (r.parsed != null) {
                     cachedActionId = found;
                     return r;
@@ -191,7 +231,8 @@ final class NativeQuota {
     private static Result postAction(String cookie, String userAgent,
                                      Proxy proxy, String proxyUser,
                                      String proxyPass, long deadlineMs,
-                                     String baseUrl, String actionId) {
+                                     String baseUrl, String actionId,
+                                     boolean includeAgreement) {
         HttpURLConnection c = null;
         try {
             c = open(baseUrl + "/", proxy, proxyUser, proxyPass, deadlineMs);
@@ -200,7 +241,8 @@ final class NativeQuota {
             museHeaders(c, cookie, "text/x-component");
             c.setRequestProperty("Content-Type", "text/plain;charset=UTF-8");
             c.setRequestProperty("next-action", actionId);
-            byte[] body = "[{\"includeAgreement\":true}]"
+            byte[] body = ("[{\"includeAgreement\":"
+                    + includeAgreement + "}]")
                     .getBytes(StandardCharsets.UTF_8);
             c.setFixedLengthStreamingMode(body.length);
             try (OutputStream os = c.getOutputStream()) { os.write(body); }
@@ -230,16 +272,19 @@ final class NativeQuota {
         if (html == null) return null;
         String direct = findActionId(html);
         if (direct != null) return direct;
+        // Semua kemunculan /_next/static/*.js di HTML (src, preload
+        // href, RSC payload), dedup, maks 24 — referensi memindai
+        // kemunculan, bukan hanya atribut src.
         Matcher m = Pattern.compile(
-                "src=\"([^\"]*/_next/static/[^\"]+\\.js[^\"]*)\"").matcher(html);
-        int tried = 0;
-        while (m.find() && tried < 12) {
-            if (System.currentTimeMillis() + 2_000 > deadlineMs) break;
-            tried++;
-            String src = m.group(1);
-            String url = src.startsWith("http") ? src
-                    : src.startsWith("/") ? baseUrl + src : baseUrl + "/" + src;
-            String js = getText(url, cookie, userAgent, proxy,
+                "(/_next/static/[^\"']+\\.js[^\"']*)").matcher(html);
+        List<String> paths = new ArrayList<>();
+        while (m.find() && paths.size() < 24) {
+            String path = m.group(1).replace("\\u0026", "&");
+            if (!paths.contains(path)) paths.add(path);
+        }
+        for (String path : paths) {
+            if (System.currentTimeMillis() + 1_500 > deadlineMs) break;
+            String js = getText(baseUrl + path, cookie, userAgent, proxy,
                     proxyUser, proxyPass, deadlineMs);
             if (js == null) continue;
             String found = findActionId(js);
@@ -254,14 +299,26 @@ final class NativeQuota {
      * referensi), termasuk bentuk createServerReference("id",...).
      */
     static String findActionId(String text) {
-        if (text == null || !text.contains("fetchSubscriptionAction"))
-            return null;
-        Matcher m = Pattern.compile("[\"']([0-9a-f]{32,64})[\"']").matcher(text);
-        while (m.find()) {
-            int from = Math.max(0, m.start() - 220);
-            int to = Math.min(text.length(), m.end() + 220);
-            if (text.substring(from, to).contains("fetchSubscriptionAction"))
-                return m.group(1);
+        // Persis extract_muse_sub_action_id_from_script referensi:
+        // jendela 220 char SEBELUM nama action, sesudah
+        // createServerReference terakhir di jendela itu, ambil hex
+        // 32-64 terakhir. Cara lama (hex pertama dalam ±220) bisa
+        // mengambil id action lain -> POST-nya 409.
+        if (text == null) return null;
+        String needle = "fetchSubscriptionAction";
+        int pos = text.indexOf(needle);
+        while (pos >= 0) {
+            int start = Math.max(0, pos - 220);
+            String slice = text.substring(start, pos);
+            int ref = slice.lastIndexOf("createServerReference");
+            String tail = ref >= 0 ? slice.substring(ref) : slice;
+            String[] parts = tail.split("\"");
+            for (int i = parts.length - 1; i >= 0; i--) {
+                String part = parts[i];
+                if (part.length() >= 32 && part.length() <= 64
+                        && part.matches("[0-9a-fA-F]+")) return part;
+            }
+            pos = text.indexOf(needle, pos + needle.length());
         }
         return null;
     }
