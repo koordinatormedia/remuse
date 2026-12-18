@@ -153,8 +153,8 @@ public final class Ui {
     public static final int SP_4 = 4, SP_8 = 8, SP_12 = 12, SP_16 = 16, SP_24 = 24;
     // Skala tipografi (C Fase 1): caption 12, kecil 13, badan 15,
     // judul kartu 16, judul 17, headline 22.
-    public static final int TYPE_CAPTION = 12, TYPE_SMALL = 13, TYPE_BODY = 15,
-            TYPE_CARD_TITLE = 17, TYPE_TITLE = 17, TYPE_HEADLINE = 22; // D8: judul kartu 17
+    public static final int TYPE_CAPTION = 11, TYPE_SMALL = 12, TYPE_BODY = 14,
+            TYPE_CARD_TITLE = 15, TYPE_TITLE = 16, TYPE_HEADLINE = 20; // D8: judul kartu 17
     // Token semantik dua tema, kontras terhitung >=4,5:1 di latarnya
     // (krem #FAF7F2 / aurora #14101F dipertahankan, D1).
     public static int warn(Context c) { return dark(c) ? 0xFFFBBF24 : 0xFF9A5B00; }
