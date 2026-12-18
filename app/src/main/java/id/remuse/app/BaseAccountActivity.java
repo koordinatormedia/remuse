@@ -2746,9 +2746,9 @@ public abstract class BaseAccountActivity extends Activity {
         ui.postDelayed(() -> {
             if (usageSyncInFlight) {
                 usageSyncInFlight = false;
-                saveUsageFailure("timeout@sync-25s;dom", manual);
+                saveUsageFailure("timeout@sync-30s;dom [step=watchdog]", manual);
             }
-        }, 25_000);
+        }, 30_000);
     }
 
     /** Hasil observer kuota (data RSC / pasif / DOM) -> format usage

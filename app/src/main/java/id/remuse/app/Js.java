@@ -435,6 +435,8 @@ public final class Js {
         "  if (!/(^|\\.)muse\\.ai$/i.test(location.hostname || '')) return;\n" +
         "\n" +
         "  var FALLBACK_SUB_ACTION_ID = '406cd44441421b58cea8309747129141947de9f499';\n" +
+        "  function trace(step) { window.__remuseQuotaStep = step; }\n" +
+        "  function textWithTimeout(res, ms) { return Promise.race([res.text(), new Promise(function(_, rej) { setTimeout(function() { var e = new Error('timeout'); e.__remuseTimeout = true; rej(e); }, ms); })]); }\n" +
         "\n" +
         "  function parseSubscriptionObject(sub) {\n" +
         "    if (!sub || typeof sub !== 'object') return null;\n" +
@@ -601,12 +603,8 @@ public final class Js {
         "  function emitQuota(parsed, isManual, source) {\n" +
         "    if (!parsed) return false;\n" +
         "    var key = JSON.stringify(parsed);\n" +
-        "    if (isManual || window.__remuseLastUsagePayload !== key) {\n" +
-        "      window.__remuseLastUsagePayload = key;\n" +
-        "      if (window.RemuseBridge && window.RemuseBridge.onUsageParsed) {\n" +
-        "        window.RemuseBridge.onUsageParsed(key, !!isManual, source || 'data');\n" +
-        "      }\n" +
-        "    }\n" +
+        "    window.__remuseLastUsagePayload = key;\n" +
+        "    try { window.RemuseBridge.onUsageParsed(key, !!isManual, source || 'data'); } catch (e) { return false; }\n" +
         "    return true;\n" +
         "  }\n" +
         "\n" +
@@ -623,14 +621,14 @@ public final class Js {
         "    if (window.__remuseSubActionId) return window.__remuseSubActionId;\n" +
         "    try {\n" +
         "      var scripts = document.querySelectorAll('script[src*=\"/_next/static/\"]');\n" +
-        "      var deadline = Date.now() + 12000;\n" +
+        "      var deadline = Date.now() + 6000; trace('discovery');\n" +
         "      for (var i = 0; i < scripts.length && i < 16; i++) {\n" +
         "        if (Date.now() > deadline) break;\n" +
         "        var src = scripts[i].src;\n" +
         "        if (!src) continue;\n" +
         "        try {\n" +
-        "          var res = await fetchWithTimeout(src, { cache: 'force-cache' }, Math.max(1000, Math.min(5000, deadline - Date.now())));\n" +
-        "          var txt = await res.text();\n" +
+        "          var res = await fetchWithTimeout(src, { cache: 'force-cache' }, Math.max(500, Math.min(3000, deadline - Date.now())));\n" +
+        "          var txt = await textWithTimeout(res, Math.max(500, deadline - Date.now()));\n" +
         "          var mPre = txt.match(/\\.A\\((\\d+)\\)\\.then\\(\\(\\{preloadHatchSettingsData\\b/); if (mPre) window.__remusePreloadModId = parseInt(mPre[1], 10);\n" +
         "          var m = txt.match(/createServerReference\\)\\(\"([0-9a-f]{32,64})\"[^)]*\"fetchSubscriptionAction\"\\)/) || txt.match(/[\"']([0-9a-f]{40,42})[\"'][^;\\n]{0,120}\"fetchSubscriptionAction\"/);\n" +
         "          if (m && m[1]) {\n" +
@@ -643,16 +641,16 @@ public final class Js {
         "    return FALLBACK_SUB_ACTION_ID;\n" +
         "  }\n" +
         "\n" +
-        "  async function tryRuntimeCallServer() {\n" +
+        "  async function tryRuntimeCallServer() { trace('runtime');\n" +
         "    var tpGlobal = globalThis.TURBOPACK;\n" +
         "    if (!tpGlobal || Array.isArray(tpGlobal) || typeof tpGlobal.push !== 'function') return null;\n" +
         "    if (!window.__remuseTp) { tpGlobal.push(['__remuse_init__', 999999992, function(ctx) { window.__remuseTp = ctx; }]); tpGlobal.push(['__remuse_run__', { otherChunks: [], runtimeModuleIds: [999999992] }]); }\n" +
         "    var tp = window.__remuseTp; if (!tp) return null;\n" +
-        "    if (window.__remusePreloadModId && !window.__remuseSubActionId && typeof tp.A === 'function') { try { await Promise.race([tp.A(window.__remusePreloadModId), new Promise(function(_, rej) { setTimeout(function() { rej(new Error('timeout')); }, 8000); })]); } catch (e) {} }\n" +
+        "    if (window.__remusePreloadModId && !window.__remuseSubActionId && typeof tp.A === 'function') { try { await Promise.race([tp.A(window.__remusePreloadModId), new Promise(function(_, rej) { setTimeout(function() { rej(new Error('timeout')); }, 2000); })]); } catch (e) {} }\n" +
         "    var fn = null; if (tp.c && typeof tp.c.values === 'function') { for (var m of tp.c.values()) { if (m && m.exports && typeof m.exports.callServer === 'function') { fn = m.exports.callServer; break; } } }\n" +
         "    if (!fn) return null;\n" +
         "    var aid = window.__remuseSubActionId || '40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63';\n" +
-        "    var res = await Promise.race([fn(aid, [{ includeAgreement: true }]), new Promise(function(_, rej) { setTimeout(function() { var e = new Error('timeout'); e.__remuseTimeout = true; rej(e); }, 10000); })]);\n" +
+        "    var res = await Promise.race([fn(aid, [{ includeAgreement: true }]), new Promise(function(_, rej) { setTimeout(function() { var e = new Error('timeout'); e.__remuseTimeout = true; rej(e); }, 4000); })]);\n" +
         "    if (res && res.subscription) return parseSubscriptionObject(res.subscription);\n" +
         "    return parseSubscriptionObject(res);\n" +
         "  }\n" +
@@ -669,7 +667,8 @@ public final class Js {
         "    try {\n" +
         "      var actionId = await resolveSubscriptionActionId();\n" +
         "      try { var rt = await tryRuntimeCallServer(); if (rt) return emitQuota(rt, isManual, 'data'); } catch (eRt) { lastReason = (eRt && eRt.__remuseTimeout ? 'timeout' : 'runtime') + '@callServer'; }\n" +
-        "      var endpoints = [location.pathname || '/', '/'];\n" +
+        "      trace('post'); var retried409 = false;\n" +
+        "      var endpoints = [location.pathname || '/']; if (endpoints[0] !== '/') endpoints.push('/');\n" +
         "      for (var ei = 0; ei < endpoints.length; ei++) {\n" +
         "        try {\n" +
         "          var res = await fetchWithTimeout(endpoints[ei], {\n" +
@@ -681,10 +680,10 @@ public final class Js {
         "              'Next-Action': actionId\n" +
         "            },\n" +
         "            body: JSON.stringify([{ includeAgreement: false }])\n" +
-        "          }, 8000);\n" +
-        "          if (res && res.status === 409) { res = await fetchWithTimeout(endpoints[ei], { method: 'POST', credentials: 'include', headers: { 'Accept': 'text/x-component', 'Content-Type': 'text/plain;charset=UTF-8', 'Next-Action': actionId }, body: JSON.stringify([{ includeAgreement: true }]) }, 8000); }\n" +
+        "          }, 5000);\n" +
+        "          if (res && res.status === 409 && !retried409) { retried409 = true; trace('post-409-retry'); res = await fetchWithTimeout(endpoints[ei], { method: 'POST', credentials: 'include', headers: { 'Accept': 'text/x-component', 'Content-Type': 'text/plain;charset=UTF-8', 'Next-Action': actionId }, body: JSON.stringify([{ includeAgreement: true }]) }, 5000); }\n" +
         "          if (res && res.ok) {\n" +
-        "            var txt = await res.text();\n" +
+        "            var txt = await textWithTimeout(res, 3000);\n" +
         "            var parsed = parseRscText(txt);\n" +
         "            if (parsed) {\n" +
         "              return emitQuota(parsed, isManual, 'data');\n" +
@@ -711,22 +710,25 @@ public final class Js {
         "  }\n" +
         "\n" +
         "  window.__remuseSyncUsageNow = async function(isManual) {\n" +
-        "    var ok = await fetchQuotaDirect(isManual);\n" +
-        "    if (!ok && window.__remuseQuotaFetching) return true; // putaran manual menyusul\n" +
-        "    if (!ok) {\n" +
-        "      var domParsed = extractDomUsage();\n" +
-        "      ok = emitQuota(domParsed, isManual, 'ui');\n" +
-        "    }\n" +
-        "    if (!ok && window.RemuseBridge && window.RemuseBridge.onUsageSyncFailed) {\n" +
-        "      // Kegagalan selalu dilaporkan dengan alasan persis agar sisi\n" +
-        "      // Java menulis detail + waktu percobaan (tidak membeku lama).\n" +
-        "      window.RemuseBridge.onUsageSyncFailed(\n" +
-        "        (window.__remuseQuotaLastReason || 'no-subscription') + ';dom', !!isManual);\n" +
-        "    }\n" +
-        "    return ok;\n" +
+        "    trace('start');\n" +
+        "    var work = (async function() {\n" +
+        "      var ok = await fetchQuotaDirect(isManual);\n" +
+        "      if (!ok && window.__remuseQuotaFetching) return true;\n" +
+        "      if (!ok) { trace('dom'); ok = emitQuota(extractDomUsage(), isManual, 'ui'); }\n" +
+        "      if (!ok) {\n" +
+        "        try { window.RemuseBridge.onUsageSyncFailed((window.__remuseQuotaLastReason || 'no-subscription') + ';dom [step=' + (window.__remuseQuotaStep || '?') + ']', !!isManual); } catch (e) {}\n" +
+        "      }\n" +
+        "      return ok;\n" +
+        "    })();\n" +
+        "    var deadline = new Promise(function(resolve) { setTimeout(function() {\n" +
+        "      window.__remuseQuotaFetching = false;\n" +
+        "      try { window.RemuseBridge.onUsageSyncFailed('timeout@sync-18s;dom [step=' + (window.__remuseQuotaStep || '?') + ']', !!isManual); } catch (e) {}\n" +
+        "      resolve(false);\n" +
+        "    }, 18000); });\n" +
+        "    return Promise.race([work, deadline]);\n" +
         "  };\n" +
         "\n" +
-        "  if (!window.__remuseRawFetch) {\n" +
+"  if (!window.__remuseRawFetch) {\n" +
         "    window.__remuseRawFetch = window.fetch.bind(window);\n" +
         "    window.fetch = async function() {\n" +
         "      var args = arguments;\n" +
